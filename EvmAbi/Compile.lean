@@ -331,7 +331,8 @@ generic layout's to the right. -/
 exactly what `encode` produces. -/
 theorem run_eq_encode {t : Ty} {f : ValBA t → Builder} (hf : Denotes t f) (v : ValBA t) :
     (f v).run = encode t v := by
-  rw [Builder.run_eq_toByteArray, hf v, ← Builder.run_eq_toByteArray, encode]
+  rw [Builder.run_eq_toByteArray, hf v, ← Builder.run_eq_toByteArray,
+    ← encodeBuilder_eq t v, encodeBuilder]
 
 /-- The compiled encoder inherits the verified roundtrip: what it writes,
 `decodeStrict` reads back as the very same value. -/
