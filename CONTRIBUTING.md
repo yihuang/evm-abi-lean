@@ -24,7 +24,7 @@ Use a **local hint list** instead (`grind [lemma₁, …, lemmaₙ]`), at most a
 six lemmas, and prefer a fresh `lake build` when you need to be sure.  `grind`
 also rejects local hypotheses and mutual-block siblings as arguments
 ("redundant parameter"); pass an *instantiated* application
-(`decodeElemsBA_eq t k ba off`, `ih (off + 1) (by omega)`) rather than a bare
+(`decodeElemBAVal_eq_spec t ba ho to E`, `ih (off + 1) (by omega)`) rather than a bare
 name.
 
 ### Bare `grind` is a default-set dependency
