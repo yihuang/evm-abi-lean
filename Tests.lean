@@ -645,6 +645,67 @@ example : decodePacked (tupleList (List.replicate 1024 (.uint 1)) (by decide))
 #eval (decodePacked (tupleList (List.replicate 8192 (.uint 1)) (by decide))
     (encodePacked (tupleList (List.replicate 8192 (.uint 1)) (by decide)) (repU8 8192))).isSome  -- true
 
+/-! ## Packed ABI: the swapped runtime decoder against the specification
+
+`decodePackedBAVal` is the packed specification at the offset, and
+`decodePackedBAVal_eq_fast` is the `@[csimp]` swap that makes compiled code run
+the packed `ByteArray` walk in its place — the packed counterpart of the
+standard codec's swap rows above.  These rows execute the swap: `decodePackedBA`
+(compiled: the offset walker) against `decodePacked` (the specification, still
+the list-level walk) on the same bytes, compared under `ValBA.toList` — `t.Val`'s
+payloads are lists and strings, so the comparison is decidable where `ValBA`'s
+`ByteArray` payloads are not. -/
+
+private def packedDecodesLikeSpec (t : Ty) [DecidableEq t.Val] (ba : ByteArray) : Bool :=
+  decide ((decodePackedBA t ba).map (ValBA.toList t) = decodePacked t ba.data.toList)
+
+/-- The scalar clauses: the tight widths, including the `int` two's-complement
+path and the two payload widths. -/
+example : packedDecodesLikeSpec (.uint 1)
+    (encodePacked (.uint 1) ⟨42, by decide⟩).toByteArray := by
+  native_decide
+
+example : packedDecodesLikeSpec (.int 1)
+    (encodePacked (.int 1) ⟨-1, by decide⟩).toByteArray := by
+  native_decide
+
+example : packedDecodesLikeSpec .bool (encodePacked .bool false).toByteArray := by native_decide
+
+example : packedDecodesLikeSpec .address
+    (encodePacked .address ⟨List.replicate 17 0 ++ [0xAB, 0xCD, 0xEF], by decide⟩).toByteArray := by
+  native_decide
+
+example : packedDecodesLikeSpec (.bytesN 4)
+    (encodePacked (.bytesN 4) ⟨[0xDE, 0xAD, 0xBE, 0xEF], by decide⟩).toByteArray := by native_decide
+
+/-- The compound walk: a tuple whose components advance the cursor by
+different packed widths, a fixed array (whose elements are the standard padded
+slots, the delegation to `decodeElemsBAVal`), and a nested tuple. -/
+example : packedDecodesLikeSpec (.tuple (.uint 1) [.bool])
+    (encodePacked (.tuple (.uint 1) [.bool]) (⟨42, by decide⟩, (true, ()))).toByteArray := by
+  native_decide
+
+example : packedDecodesLikeSpec (.fixedArray (.uint 1) 3 (by decide))
+    (encodePacked (.fixedArray (.uint 1) 3 (by decide))
+      ⟨[⟨1, by decide⟩, ⟨2, by decide⟩, ⟨3, by decide⟩], by decide⟩).toByteArray := by native_decide
+
+example : packedDecodesLikeSpec (.tuple (.tuple (.uint 1) [.bool]) [.bytesN 2])
+    (encodePacked (.tuple (.tuple (.uint 1) [.bool]) [.bytesN 2])
+      ((⟨42, by decide⟩, (true, ())), (⟨[0xAB, 0xCD], by decide⟩, ()))).toByteArray := by native_decide
+
+/-- Prefix tolerance and rejection: trailing junk after the packed value is
+invisible to both, a truncated buffer is refused by both (the fixed array's
+guard), and a dynamic type is refused by both — packed encoding carries no
+length to delimit it. -/
+example : packedDecodesLikeSpec (.uint 1) (([42, 99] : List UInt8).toByteArray) := by
+  native_decide
+
+example : packedDecodesLikeSpec (.fixedArray (.uint 1) 2 (by decide))
+    (([42] : List UInt8).toByteArray) := by native_decide
+
+example : packedDecodesLikeSpec (.array (.uint 1)) (([1, 2, 3] : List UInt8).toByteArray) := by
+  native_decide
+
 /-! ## Builder
 
 The builder denotes the byte list it stands for, and `run` produces exactly

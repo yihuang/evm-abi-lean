@@ -87,11 +87,12 @@ the packed `ValBA` walker `decodePackedBAElem` / `decodePackedTupleBA` /
 and the `@[csimp]` swap `decodePackedBAVal_eq_fast`.  The transport family for
 the runtime decoder is then one family, `decodePackedBAValFast_eq_spec` with
 its two `GetBA` companions, stated against the specification directly.
-Prototype measured at 377 source lines (~162 proof-body lines) *before* the
-doc-driven refactor of the case proofs; the packed agreement family has only
-eight `Ty` clauses (five scalar, one array, one tuple, one `none`) because
-packed decoding rejects every dynamic type, so it is materially smaller than
-the standard codec's 175-line family.
+The prototype was measured at 377 source lines while the case proofs were
+still being shaped; the finished module is 158 proof-body lines (the
+declaration-level ledger is in `docs/design.md` §6).  The packed agreement
+family has only eight `Ty` clauses (five scalar, one array, one tuple, one
+`none`) because packed decoding rejects every dynamic type, so it is
+materially smaller than the standard codec's 175-line family.
 
 **(b) No new `ByteArray` API; keep the packed layer list-level only.**
 This is the status quo of the walk: the packed decoder's only definition *is*

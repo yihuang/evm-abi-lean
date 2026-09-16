@@ -98,7 +98,14 @@ The packed codec mirrors the standard one: encoding is assembled with the
 `Builder` chunk tree (`putPacked`, materialized once by `toList`),
 and decoding is a single linear pass with `Get2` walkers
 (`decodePackedElem` / `decodePackedTuple`), reading array elements at
-their padded widths via the standard `decodeElems`.
+their padded widths via the standard `decodeElems`.  The runtime side has
+the standard codec's shape too: `EvmAbi.Codec.Packed` defines
+`decodePackedBAVal` as `decodePacked` at the offset with the payloads
+materialised (`ValBA.ofList`), makes compiled code run the packed
+`ByteArray` walk by `@[csimp] decodePackedBAVal_eq_fast`, and proves that
+walk against the specification in one family
+(`decodePackedBAValFast_eq_spec`), so the packed runtime decoder is not a
+second decoder.
 
 Packed sizes are computed by `packedSize : Ty → Nat` for static types
 (`uint8` → 1 byte, `address` → 20 bytes, `uint8[3]` → 96 bytes — array
@@ -457,7 +464,7 @@ The proof is built in incremental layers, each reusable independently:
 | **8. Head/tail combinator** | `Parts` | The core ABI layout abstraction (`Part`, `encodeParts`, offset-correctness theorems); type-independent |
 | **9. Spec codec** | `Spec` + `Spec.Roundtrip` / `Spec.Sound` / `Spec.Strict` | `Ty`-indexed `Spec.encode` (the `List UInt8` specification) and `Spec.encodeByteArray` (the same builder run into a `ByteArray`); the linear decoder `Spec.decode` (`Get2` walkers `decodeElem`/`decodeElems`/`decodeTuple`); bound-free static delegation in `Spec`; roundtrip and soundness families in their own files; strict API `Spec.decodeStrict`/`Spec.IsCanonical` and the capstones |
 | **10. Runtime codec** | `Codec` + `Codec.ByteArray` | `encode`/`decode`/`decodeStrict`/`IsCanonical` over `ByteArray` and `ValBA`; the offset primitives (`natAtBA`, `windowList`), the `ValBA` walkers, the `toList_putBA` encoder bridge, the agreement lemmas (`decodeBAValFast_eq`, `decodeBAVal_eq_fused`, `decodeStrictBAVal_eq`, `decodeStrictBA_eq`) that carry the `Spec` theorems across, `ValBA.toList_injective` that carries conclusions back, and the runtime capstones (`decodeStrict_encode`, `encode_of_decodeStrict`, `decodeStrict_eq_some_iff`, `isCanonical_iff`) |
-| **11. Packed ABI** | `Packed` | Packed encoding for all-static types; primitive packed codecs, type-indexed `encodePacked`/`decodePacked`, static packed roundtrip |
+| **11. Packed ABI** | `Packed` + `Codec.Packed` | Packed encoding for all-static types; primitive packed codecs, type-indexed `encodePacked`/`decodePacked`, static packed roundtrip; the runtime packed decoder *defined* as `decodePacked` at the offset, with the packed `ValBA` walker swapped in by `@[csimp] decodePackedBAVal_eq_fast` and one agreement family against it |
 | **12. Human-readable ABI** | `HumanReadable` | Solidity-signature parser (`Ty.parse`, `AbiItem.parse`, `AbiParam.parseList`) |
 | **13. Compile-time macros** | `HumanReadable.Meta` | `ty!`, `item!`, `params!` — parse string literals at elaboration time |
 | **14. Compiler target** | `Compile` + `Compile.Decode` | The layout machine (`Acc`, its invariant `Acc.Inv` and one lemma per instruction) and the element loops; the component readers, element loops and compound clauses of the decoder; `Denotes` and `Reads` — the contracts every compiled codec is proved to satisfy |

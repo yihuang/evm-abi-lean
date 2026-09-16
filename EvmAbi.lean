@@ -59,10 +59,19 @@ the historical build order, nodes 1–8):
                   lemmas that carry the `Spec` theorems onto the `ByteArray`
                   side.  Nested under `EvmAbi.Codec` because it is an
                   implementation detail of the runtime layer
+* `EvmAbi.Codec.Packed` — the same for packed: tight-width primitives at an
+                  offset, the packed `ValBA` walker that compiled code runs,
+                  and the one agreement family against the packed
+                  specification.  `decodePackedBAVal` is *defined* as
+                  `EvmAbi.Packed`'s `decodePacked` at the offset with the
+                  payloads materialised, so the runtime packed decoder is not
+                  a second walk
 * `EvmAbi.Parts`   — head/tail combinator: `Part`, `encodeParts`, offset theorems
 * `EvmAbi.Packed`  — packed ABI (`abi.encodePacked`, Solidity's non-standard
                   packed mode): tight scalars, in-place dynamic payloads,
-                  padded array elements; static packed roundtrip
+                  padded array elements; static packed roundtrip.  The list
+                  layer is the specification; the runtime decoder over
+                  `ByteArray`s is a composition of it (`EvmAbi.Codec.Packed`)
 * `EvmAbi.Compile` — the ABI compiler's target language: a small abstract
                   machine for the head/tail layout (`Acc.start`/`static`/
                   `dyn`/`finish` plus one element loop) whose every step is

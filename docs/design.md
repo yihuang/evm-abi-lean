@@ -268,6 +268,26 @@ Dynamic types encode but do not decode: packed encoding provides no
 mechanism to delimit variable-length elements, so `decodePacked` returns
 `none` for them rather than guessing.
 
+**The runtime packed decoder** (`EvmAbi/Codec/Packed.lean`, nested under
+`EvmAbi.Codec`) has the #57 shape.  It is not a second decoder:
+`decodePackedBAVal` is *defined* as the packed specification at the offset
+with the payloads materialised,
+
+```lean
+def decodePackedBAVal (t : Ty) (ba : ByteArray) (off : Nat) : Option (ValBA t) :=
+  (decodePacked t (ba.data.toList.drop off)).map (ValBA.ofList t)
+```
+
+so its agreement with the specification is the definition.  The packed
+`ValBA` walker (`decodePackedBAValFast`, with `decodePackedElemBA` /
+`decodePackedTupleBA`, structurally recursive on the type exactly like the
+list walk) is an implementation, and `@[csimp] decodePackedBAVal_eq_fast`
+makes compiled code run it.  Its whole correctness argument is one family,
+`decodePackedBAValFast_eq_spec` with its two `GetBA` companions, stated
+against the specification directly; the five packed atoms get one agreement
+lemma each (`decodeUintPackedBA_eq`, …) because they read windows rather than
+slices of the buffer.
+
 ### 3.6 Decoder Proof Structure
 
 The decoder's theorems live in `Spec.lean` alongside the encoder; each
@@ -791,6 +811,71 @@ Measured on flat `bytes[]` (500/2000 elements, same machine): `Spec.decodeStrict
 reflection decoder); `Spec.encode` 618/2507 µs → **283/1173 µs**.  The two
 value families are one value family materialized two ways, like `Spec.encode`
 and `Spec.encodeByteArray`.
+
+### Packed Runtime Decoder (`Codec/Packed.lean`) — done
+
+Issue #59 asks that no hand-copied `Ty`-case walk survive in more than one
+place per wire format.  For the standard wire format #57 answered that with a
+runtime decoder *defined* as the specification composed at an offset plus a
+`@[csimp]`-swapped implementation; packed had no runtime side at all, so its
+walk sat in the definition position — a third `Ty`-case walk next to
+`Spec.decode` and `decodeBAValFast`.  The measurement is in
+`docs/spike-59-packed.md`; this is the ledger.
+
+Before (on `main`), by `scripts/proof-body-lines.py`:
+
+| module | proof-body lines | term-mode | declarations |
+|---|---|---|---|
+| `EvmAbi/Packed.lean` | 217 | 5 | 43 |
+| `EvmAbi/Codec/Packed.lean` | — | — | — |
+| `Tests.lean` | 346 | 34 | — |
+
+Of the 217: 89 lines of primitive `PrefixCodec`s and their width algebra, 39
+of encoder length lemmas, 4 of encoder denotation, and the 85-line
+transport/roundtrip family — `decodePackedElem_append` alone is 60 — whose
+every statement names the hand-written walk.
+
+After:
+
+| module | proof-body lines | term-mode | declarations |
+|---|---|---|---|
+| `EvmAbi/Packed.lean` | 217 (unchanged) | 5 | 43 |
+| `EvmAbi/Codec/Packed.lean` | 158 | 1 | 15 |
+| `Tests.lean` | 366 | 34 | — |
+
+The 158 lines of the new module are 21 for the five atoms' agreement lemmas
+(each `windowList_eq` plus clamped length arithmetic — the packed atoms read
+windows, not slices), 10 for two arithmetic/option helpers, 6 for the walker
+definition, 101 for the single agreement family
+(`decodePackedElemBA_eq` 75, `decodePackedTupleBA_eq` 12,
+`decodePackedBAValFast_eq_spec` 14), 20 for the denotation-injectivity lemmas
+that turn agreement into equality of the runtime answers, and the
+`@[csimp]` swap itself one term.  The family is smaller than the standard
+codec's 175-line post-#57 family for a structural reason: packed decoding
+rejects every dynamic type, so it has eight clauses (five scalars, one
+standard-element array, one tuple, one `none`) and no `bytes`/`string`
+length-word cases.
+
+The purchase is the same one #57 bought.  `decodePacked` is now the only
+packed decoder *definition*: the runtime entry point is `EvmAbi.decodePacked`
+at the offset with the payloads materialised, the compiled walk is a
+proved implementation of it (`decodePackedBAValFast_eq_spec`, then
+`decodePackedBAValFast_eq` and the swap), and the packed wire format's
+element/tuple skeleton exists once, in the specification.  `EvmAbi/Packed.lean`
+is untouched — not one statement, name or proof body — so the wire format,
+the list-level API and the kernel-reducibility of packed decodes are exactly
+as they were.
+
+Two designs were considered and rejected in the spike.  *No runtime API at
+all* is the null hypothesis: the walk stays in the definition position and
+nothing collapses.  *Defining packed decoding by repadding to the standard
+layout* is the most attractive on paper — the standard specification would be
+the only decoder — but the packed layout is not compositional at the value
+level (array elements are already standard padded words, so the repadder must
+be the identity on arrays while splitting tuples by `packedSize`), `intM`
+needs sign extension while `bytesN`/`address` pad on the other side, and it
+would need two families (repadder correctness for the roundtrip plus a
+general agreement for the swap) instead of one.
 
 ### Faster Word Encoding — done, upstream
 

@@ -38,7 +38,14 @@ the definition through `encodeBuilder_eq`).
 `EvmAbi.Packed` (`decodePacked`) mirrors the codec shape — a `Builder`
 encoder (`putPacked`) and `Get2` walkers (`decodePackedElem` /
 `decodePackedTuple`) — and reads array elements via the bound-free static
-delegation (`Spec.decodeElems` / `Spec.decode_static_append`).
+delegation (`Spec.decodeElems` / `Spec.decode_static_append`).  Its runtime
+decoder has the same composition shape (`EvmAbi.Codec.Packed`):
+`decodePackedBAVal` **is** `decodePacked` at the offset with `ValBA.ofList`,
+the packed `ValBA` walker (`decodePackedElemBA` / `decodePackedTupleBA` /
+`decodePackedBAValFast`) is what `@[csimp] decodePackedBAVal_eq_fast` runs,
+and its whole correctness argument is the one family
+`decodePackedBAValFast_eq_spec` (with its `GetBA` companions) stated against
+`decodePacked` directly.
 `EvmAbi.Codec.ByteArray` mirrors the decoder over offsets — `GetBA` is
 `Get2` with the two cursors as naturals into one buffer — and pairs every
 primitive with an agreement lemma under `off ↦ ba.data.toList.drop off`, so
