@@ -557,7 +557,7 @@ value family by one rewrite. -/
 
 /- The `array` clause of the `ValBA` decoder matches its length word
 dependently, so neither scrutinee can be rewritten in place — the same
-device as `decodeBA_array_none`/`_pos` resolves it. -/
+device as `decodeBAValFast_array_none`/`_pos` resolves it. -/
 
 private theorem decodeBAValFast_array_none {t : Ty} {ba : ByteArray} {off : Nat}
     (hk : natAtBA ba off = none) :
