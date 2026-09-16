@@ -1332,4 +1332,81 @@ example :
       (((encode (.array (.uint 32)) ⟨[⟨7, by decide⟩], by decide⟩).push 0).push 0)).isNone := by
   native_decide
 
+/-! ## the swapped encoder against the specification
+
+`encode` is the specification composition and `encode_eq_fast` swaps the
+streaming `encodeFast` in for compiled code; the rows below run the compiled
+encoder — under `#eval` / `native_decide`, so the swap fires — against
+`Spec.encode`, which the kernel evaluates from the definition.  A fused arm
+that writes the length word, an offset or a padding run differently shows up
+here and nowhere in the proofs, which are stated over the definition. -/
+
+/-- The compiled encoder against the specification encoder of the same value,
+compared as bytes (`ValBA`'s payloads are `ByteArray`s and have no
+`DecidableEq`, so the comparison goes through the denotation). -/
+private def encodesLikeSpec (t : Ty) (v : ValBA t) : Bool :=
+  decide ((encode t v).data.toList = Spec.encode t (ValBA.toList t v))
+
+/-- A static type: no head/tail layout, one word out of the buffer. -/
+example : encodesLikeSpec (t := .uint 32) ⟨7, by decide⟩ := by native_decide
+
+example : encodesLikeSpec (t := .uint 32) ⟨UInt256.ofNat (2 ^ 200 + 12345), by decide⟩ := by
+  native_decide
+
+/-- A static tuple: the straight-line several-word arm. -/
+example : encodesLikeSpec (t := .tuple .bool [.address, .bytesN 4])
+    (true, ⟨((List.range 20).map (fun i => UInt8.ofNat (i + 1))).toByteArray, by decide⟩,
+     ⟨[1, 2, 3, 4].toByteArray, by decide⟩, ()) := by native_decide
+
+/-- A dynamic component: the length word, the payload and the padding run.
+One payload fills its word and one does not, so both padding arms are hit. -/
+example : encodesLikeSpec (t := .bytes) ⟨[].toByteArray, by decide⟩ := by native_decide
+
+example : encodesLikeSpec (t := .bytes) ⟨(List.replicate 32 7).toByteArray, by decide⟩ := by
+  native_decide
+
+-- `[1, 2, 3]` pads by 29, `[0, 2, 3]` writes a leading zero byte that a
+-- shift would lose, and 31 bytes pads by one.
+example : encodesLikeSpec (t := .bytes) ⟨[1, 2, 3].toByteArray, by decide⟩ := by native_decide
+
+example : encodesLikeSpec (t := .bytes) ⟨[0, 2, 3].toByteArray, by decide⟩ := by native_decide
+
+example : encodesLikeSpec (t := .bytes) ⟨(List.replicate 31 7).toByteArray, by decide⟩ := by
+  native_decide
+
+example : encodesLikeSpec (t := .string) ⟨"héllo wörld", by native_decide⟩ := by native_decide
+
+/-- A dynamic array: the element loop, the offset words and the tail section. -/
+example : encodesLikeSpec (t := .array .bool)
+    ⟨[true, false, true, true], by decide⟩ := by native_decide
+
+example : encodesLikeSpec (t := .array .bytes)
+    ⟨[⟨(List.replicate 32 7).toByteArray, by decide⟩, ⟨[1, 2, 3].toByteArray, by decide⟩,
+      ⟨[].toByteArray, by decide⟩], by decide⟩ := by native_decide
+
+example : encodesLikeSpec (t := .array .string)
+    ⟨[⟨"", by native_decide⟩, ⟨"hi", by native_decide⟩,
+      ⟨"héllo wörld", by native_decide⟩], by decide⟩ := by native_decide
+
+example : encodesLikeSpec (t := .array (.uint 32))
+    ⟨[⟨7, by decide⟩, ⟨8, by decide⟩, ⟨9, by decide⟩], by decide⟩ := by native_decide
+
+example : encodesLikeSpec (t := .array (.uint 32)) ⟨[], by decide⟩ := by native_decide
+
+/-- A tuple mixing static and dynamic components: both cursors in one value. -/
+example : encodesLikeSpec (t := .tuple .bytes [.array (.uint 32)])
+    (⟨[1, 2, 3].toByteArray, by decide⟩,
+     ⟨[⟨7, by decide⟩, ⟨8, by decide⟩, ⟨9, by decide⟩], by decide⟩, ()) := by native_decide
+
+example : encodesLikeSpec (t := .tuple (.uint 8) [.string, .bool, .bytes])
+    (⟨200, by decide⟩, ⟨"héllo", by native_decide⟩, true,
+     ⟨(List.replicate 32 9).toByteArray, by decide⟩, ()) := by native_decide
+
+/-- …and the definition's own equality, which is what the swap is stated
+against: `encode` reduces to `Spec.encode` packed, so this is the kernel's
+`rfl` and not the swap. -/
+example (v : ValBA (.array .bytes)) :
+    encode (.array .bytes) v = (Spec.encode (.array .bytes) (ValBA.toList (.array .bytes) v)).toByteArray :=
+  encode_eq (.array .bytes) v
+
 end EvmAbi
