@@ -290,9 +290,11 @@ theorem wf_head_partOf {t : Ty} (v : t.Val) (hal : Aligned (encode t v).length) 
   · exact wf_head_partOf_dynamic v (by simpa using hs) hal
 
 /- Every encoding is 32-byte aligned; equivalently every part list produced
-by `partOf`/`partsOfTuple` is well-formed.  The three theorems are mutual:
+by `partOf`/`partsOfTuple` is well-formed.  The theorems are mutual:
 alignment of a compound encoding reduces to well-formedness of its part
-list, which reduces to alignment of each component. -/
+list, which reduces to alignment of each component.  `wf_partOf` is the one
+place the component-level reduction lives; the three recursive sites below
+all call it. -/
 mutual
 /-- Every encoding is 32-byte aligned. -/
 theorem encode_length_aligned (t : Ty) (v : t.Val) :
@@ -322,10 +324,17 @@ theorem encode_length_aligned (t : Ty) (v : t.Val) :
         exact dvd_length_encodeParts (wf_map_partOf t vs)
     | tuple head tail =>
         obtain ⟨v, vs⟩ := v
-        have hpart := wf_head_partOf v (encode_length_aligned head v)
         simp only [encode, put]
-        exact dvd_length_encodeParts (wf_cons hpart (wf_partsOfTuple tail vs))
+        exact dvd_length_encodeParts (wf_cons (wf_partOf head v) (wf_partsOfTuple tail vs))
 termination_by 4 * sizeOf t
+
+/-- A component's part is well-formed, from the component's own alignment:
+this is `wf_head_partOf` at this block's `encode_length_aligned`, and the
+single derivation the three recursive sites share. -/
+theorem wf_partOf (t : Ty) (v : t.Val) :
+    32 ∣ (partOf t v).head.toList.length ∧ 32 ∣ (partOf t v).tail.toList.length :=
+  wf_head_partOf v (encode_length_aligned t v)
+termination_by 4 * sizeOf t + 1
 
 /-- Element lists mapped through `partOf` are well-formed. -/
 theorem wf_map_partOf (t : Ty) (vs : List t.Val) :
@@ -337,9 +346,9 @@ theorem wf_map_partOf (t : Ty) (vs : List t.Val) :
   | cons w ws ih =>
       rw [List.map_cons]
       apply wf_cons
-      · exact wf_head_partOf w (encode_length_aligned t w)
+      · exact wf_partOf t w
       · exact ih
-termination_by 4 * sizeOf t + 1
+termination_by 4 * sizeOf t + 2
 
 /-- Tuple part lists are well-formed. -/
 theorem wf_partsOfTuple : (ts : List Ty) → (vs : TupleVal ts) →
@@ -350,9 +359,9 @@ theorem wf_partsOfTuple : (ts : List Ty) → (vs : TupleVal ts) →
   | t :: ts, (v, vs) => by
       simp only [partsOfTuple]
       apply wf_cons
-      · exact wf_head_partOf v (encode_length_aligned t v)
+      · exact wf_partOf t v
       · exact wf_partsOfTuple ts vs
-termination_by ts => 4 * sizeOf ts + 2
+termination_by ts => 4 * sizeOf ts + 3
 end
 
 /-! ## Package C: appended-buffer read lemmas -/
