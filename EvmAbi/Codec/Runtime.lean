@@ -8,9 +8,13 @@ import EvmAbi.ValBA
 The runtime codec users run: `encode` (`ValBA` values into a `ByteArray`),
 `decode` / `decodeStrict` (`ByteArray` into `ValBA` values), and
 `IsCanonical`.  The list-based specification codec lives in
-`EvmAbi.Spec`; the runtime decoder *is* a composition of it (see
-`EvmAbi.Codec.ByteArray`), and the encoder is paired with `toList_putBA`, so
-nothing is reproved.
+`EvmAbi.Spec`; both directions *are* a composition of it — the decoder at an
+offset (see `EvmAbi.Codec.ByteArray`), the encoder as
+`(Spec.encode t (ValBA.toList t v)).toByteArray`.  The builder walk
+`encodeBuilder` (with `putBA` under it) is the encoder's *implementation*, and
+`toList_putBA` its whole correctness argument: one family says the walk runs
+what the definition specifies, and `encodeBuilder_eq` is the one-line bridge
+between them.
 
 The capstones at the end — `decodeStrict_encode`, `encode_of_decodeStrict`,
 `decodeStrict_eq_some_iff`, `isCanonical_iff` — are the `Spec` capstones
@@ -267,24 +271,41 @@ theorem partsOfTupleBA_equiv : ∀ (ts : List Ty) (vs : TupleValBA ts),
 termination_by ts => sizeOf ts
 end
 
-/-- **Runtime ABI encoder**: the efficient path users run — `ValBA`
-values, `ByteArray` output, one builder pass. -/
-def encode (t : Ty) (v : ValBA t) : ByteArray := (putBA t v).run
+/-! ### the runtime encoder, defined as the specification
+
+The builder walk is an *implementation*, not the definition: `encode` is the
+specification encoder of the denotation, packed into a `ByteArray`.  The
+single family `toList_putBA` is the walk's whole correctness argument (it
+denotes `Spec.encode` of the denotation), and `encodeBuilder_eq` bridges it to
+the definition; the streaming `encodeFast` is swapped in for the definition by
+`@[csimp]` in `EvmAbi.Codec.Stream`. -/
+
+/-- **Runtime ABI encoder**: `Spec.encode` of the denotation, packed — the
+definition compiled code is swapped away from. -/
+def encode (t : Ty) (v : ValBA t) : ByteArray :=
+  (Spec.encode t (ValBA.toList t v)).toByteArray
+
+/-- The builder walk: `ValBA` values, one pass, the same bytes as `encode`. -/
+def encodeBuilder (t : Ty) (v : ValBA t) : ByteArray := (putBA t v).run
+
+/-- The walk denotes the definition: `encodeBuilder` runs what `encode`
+specifies. -/
+theorem encodeBuilder_eq (t : Ty) (v : ValBA t) : encodeBuilder t v = encode t v :=
+  Builder.run_eq_toByteArray (putBA t v) |>.trans (congrArg List.toByteArray (toList_putBA t v))
 
 /-- The runtime encoder denotes the spec encoder of the same value. -/
 @[simp] theorem data_toList_encode (t : Ty) (v : ValBA t) :
     (encode t v).data.toList = Spec.encode t (ValBA.toList t v) := by
-  grind [encode, Builder.data_toList_run, toList_putBA]
+  rw [encode, List.toList_data_toByteArray]
 
 /-- …equivalently, the runtime encoder is the spec encoding packed into a
 `ByteArray`. -/
 theorem encode_eq (t : Ty) (v : ValBA t) :
-    encode t v = (Spec.encode t (ValBA.toList t v)).toByteArray := by
-  grind [encode, Builder.run_eq_toByteArray, toList_putBA]
+    encode t v = (Spec.encode t (ValBA.toList t v)).toByteArray := rfl
 
 @[simp] theorem size_encode (t : Ty) (v : ValBA t) :
     (encode t v).size = (Spec.encode t (ValBA.toList t v)).length := by
-  grind [encode, Builder.size_run, Builder.size_eq_length_toList, toList_putBA]
+  simp only [encode, ByteArray.size_eq_toList_length, List.toList_data_toByteArray]
 
 /-! ## the runtime decoder -/
 
@@ -368,4 +389,3 @@ theorem isCanonical_iff (t : Ty) (ba : ByteArray)
     rw [he] at hr
     rw [IsCanonical, hr]
     rfl
-

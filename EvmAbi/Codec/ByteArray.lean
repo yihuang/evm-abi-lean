@@ -557,7 +557,7 @@ value family by one rewrite. -/
 
 /- The `array` clause of the `ValBA` decoder matches its length word
 dependently, so neither scrutinee can be rewritten in place — the same
-device as `decodeBA_array_none`/`_pos` resolves it. -/
+device as `decodeBAValFast_array_none`/`_pos` resolves it. -/
 
 private theorem decodeBAValFast_array_none {t : Ty} {ba : ByteArray} {off : Nat}
     (hk : natAtBA ba off = none) :
@@ -912,7 +912,7 @@ theorem decodeElemBAVal_eq_spec (t : Ty) (ba : ByteArray) (ho to E : Nat) :
               | some q =>
                   obtain ⟨v', n', rest⟩ := q
                   grind [decode_rest t v' _ rest n' hd, drop_drop_ba,
-                    Option.map_some, Option.some.injEq, Prod.mk.injEq]
+                    Option.some.injEq, Prod.mk.injEq]
         · rw [if_neg hoE, if_neg hoE]; rfl
   · simp only []
     cases hw : decodeBAValFast t ba ho with
@@ -928,7 +928,7 @@ theorem decodeElemBAVal_eq_spec (t : Ty) (ba : ByteArray) (ho to E : Nat) :
         | some q =>
             obtain ⟨v', n', rest⟩ := q
             grind [decode_rest t v' _ rest n' hd, drop_drop_ba,
-              Option.map_some, Option.some.injEq, Prod.mk.injEq]
+              Option.some.injEq, Prod.mk.injEq]
 termination_by 8 * sizeOf t + 1
 
 /-- **Agreement**, element runs. -/
@@ -1012,7 +1012,7 @@ theorem decodeBAValFast_eq : @decodeBAValFast = @decodeBAVal := by
   | none => rfl
   | some q =>
       obtain ⟨v, n, rest⟩ := q
-      simp only [hd, Option.map_some, ValBA.toList_ofList]
+      simp only [Option.map_some, ValBA.toList_ofList]
 
 /-- **The swap the compiler acts on**: in compiled code the specification
 composition is replaced by the offset walker with the `uint` array fast path
@@ -1050,7 +1050,7 @@ count. -/
       have hlen : n = (encode t v).length := hs.2
       have hlen' : (encode t v).length + rest.length = (ba.data.toList).length := by
         rw [← List.length_append, hbuf]
-      simp only [hd, Option.map_some, ValBA.toList_ofList]
+      simp only [Option.map_some, ValBA.toList_ofList]
       by_cases hn : n = ba.size
       · have hrest : rest = [] := by
           rw [← hlen, hn, ← Binary.ByteArray.size_eq_toList_length] at hlen'
@@ -1083,7 +1083,7 @@ theorem decodeStrictBAVal_eq (t : Ty) (ba : ByteArray) :
       have hs := decode_sound t v ba.data.toList rest n hl
       have hbuf : encode t v ++ rest = ba.data.toList := hs.1
       have hlen : n = (encode t v).length := hs.2
-      simp only [hl, Option.map_some, ValBA.toList_ofList]
+      simp only [Option.map_some]
       by_cases hn : n = ba.size
       · have hrest : rest = [] := by
           have h1 : (encode t v).length + rest.length = (ba.data.toList).length := by
