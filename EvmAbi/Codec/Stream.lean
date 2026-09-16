@@ -22,7 +22,10 @@ dynamic component needs more: its head slot holds an offset that depends on
 every preceding tail's size, which is what the size tree below supplies.
 
 The `@[csimp]` swap sits on `encode`, not `putBA`: two builders with
-different trees are never equal, but the `ByteArray`s they run to are. -/
+different trees are never equal, but the `ByteArray`s they run to are.  The
+target is the definition — the specification composition — and the bridge is
+the walk: `encodeBuilder_eq` says the walk runs what `Spec.encode` specifies,
+`encodeBuilder_eq_fast` that the emitter runs what the walk runs. -/
 
 private theorem toList_putHeads_static {t : Ty} (h : t.isStatic = true)
     (vs : List (ValBA t)) (acc : Nat) :
@@ -866,14 +869,14 @@ def encodeFast (t : Ty) (v : ValBA t) : ByteArray :=
 
 /-- A static value's whole encoding is its head, so it streams through
 `emitVal` — a struct of words costs no `SizeT` per component. -/
-private theorem encodeBuilder_static_arm {t : Ty} (v : ValBA t) (ht : t.isStatic = true) :
+private theorem ebStatic {t : Ty} (v : ValBA t) (ht : t.isStatic = true) :
     encodeBuilder t v = emitVal (ByteArray.emptyWithCapacity (staticSize t)) t v := by
   apply ByteArray.data_inj
   rw [← Array.toList_inj]
   grind [encodeBuilder, Builder.data_toList_run, data_toList_emitVal ht, toList_emptyWithCapacity]
 
 /-- Any value at all: the walk is the size pass plus the one write pass. -/
-private theorem encodeBuilder_emitAny (t : Ty) (v : ValBA t) :
+private theorem ebAny (t : Ty) (v : ValBA t) :
     encodeBuilder t v = emitAnyRun t v := by
   apply ByteArray.data_inj
   rw [← Array.toList_inj, encodeBuilder, Builder.data_toList_run]
@@ -882,18 +885,18 @@ private theorem encodeBuilder_emitAny (t : Ty) (v : ValBA t) :
   rw [data_toList_emitAny, toList_emptyWithCapacity, List.nil_append]
 
 /-- The catch-all arm, at any type. -/
-private theorem encodeBuilder_nonarray_arm (t : Ty) (v : ValBA t) :
+private theorem ebPlain (t : Ty) (v : ValBA t) :
     encodeBuilder t v
       = if t.isStatic then emitVal (ByteArray.emptyWithCapacity (staticSize t)) t v
         else emitAnyRun t v := by
   by_cases ht : t.isStatic
   · rw [if_pos ht]
-    exact encodeBuilder_static_arm v ht
+    exact ebStatic v ht
   · rw [if_neg ht]
-    exact encodeBuilder_emitAny t v
+    exact ebAny t v
 
 /-- The streaming array arm, at either payload type. -/
-private theorem encodeBuilder_dyn_array_arm {t : Ty} (hd : t.isStatic = false)
+private theorem ebDyn {t : Ty} (hd : t.isStatic = false)
     {sizeF : ValBA t → Nat} {payloadF : ValBA t → ByteArray}
     (hsize : ∀ v : ValBA t, (putBA t v).size = dynTailSize (sizeF v))
     (hput : ∀ v : ValBA t, (putBA t v).toList = encodeBytes (payloadF v).data.toList)
@@ -912,24 +915,24 @@ private theorem encodeBuilder_dyn_array_arm {t : Ty} (hd : t.isStatic = false)
 
 /-- A static-element array needs no size tree: its total is the length word plus
 `n` element slots, and the element run is `emitVals` at the element type. -/
-private theorem encodeBuilder_static_elem_array {t : Ty} (hst : t.isStatic = true)
+private theorem ebStaticElems {t : Ty} (hst : t.isStatic = true)
     (v : ValBA (.array t)) :
     encodeBuilder (.array t) v
       = emitVals (emitUintWord
           (ByteArray.emptyWithCapacity (32 + v.val.length * staticSize t)) v.val.length)
           t v.val := by
   obtain ⟨vs, hvs⟩ := v
-  rw [encodeBuilder_nonarray_arm, if_neg (by simp [Ty.isStatic]), emitAnyRun, sizesOf, if_pos hst,
+  rw [ebPlain, if_neg (by simp [Ty.isStatic]), emitAnyRun, sizesOf, if_pos hst,
     emitAny, if_pos hst]
 
 /-- Each fused arm, given that the element type is static and occupies one
 word, and that its specialized step is `emitVal` there. -/
-private theorem encodeBuilder_fused_arm {t : Ty} (write : ByteArray → ValBA t → ByteArray)
+private theorem ebFused {t : Ty} (write : ByteArray → ValBA t → ByteArray)
     (hst : t.isStatic = true) (hsz : staticSize t = 32)
     (hwrite : ∀ acc v, write acc v = emitVal acc t v) (v : ValBA (.array t)) :
     encodeBuilder (.array t) v
       = emitValsWith write (staticElemsHead v.val.length) v.val := by
-  rw [encodeBuilder_static_elem_array hst v]
+  rw [ebStaticElems hst v]
   exact (emitVals_eq_with hwrite _ _).trans
     (by rw [hsz, staticElemsHead, Nat.mul_comm])
 
@@ -937,27 +940,20 @@ private theorem encodeBuilder_fused_arm {t : Ty} (write : ByteArray → ValBA t 
 theorem encodeBuilder_eq_fast : @encodeBuilder = @encodeFast := by
   funext t v
   match t, v with
-  | .array .bytes, ⟨vs, h⟩ =>
-      exact encodeBuilder_dyn_array_arm rfl size_putBA_bytes toList_putBA_bytes vs h _
-  | .array .string, ⟨vs, h⟩ =>
-      exact encodeBuilder_dyn_array_arm rfl size_putBA_string toList_putBA_string vs h _
+  | .array .bytes, ⟨vs, h⟩ => exact ebDyn rfl size_putBA_bytes toList_putBA_bytes vs h _
+  | .array .string, ⟨vs, h⟩ => exact ebDyn rfl size_putBA_string toList_putBA_string vs h _
   | .array (.uint m), v =>
-      exact encodeBuilder_fused_arm (emitPrim (.uint m)) rfl (by simp [staticSize])
-        (by simp [emitVal]) v
+      exact (ebFused (emitPrim (.uint m)) rfl (by simp [staticSize]) (by simp [emitVal]) v)
   | .array (.int m), v =>
-      exact encodeBuilder_fused_arm (emitPrim (.int m)) rfl (by simp [staticSize])
-        (by simp [emitVal]) v
+      exact (ebFused (emitPrim (.int m)) rfl (by simp [staticSize]) (by simp [emitVal]) v)
   | .array .bool, v =>
-      exact encodeBuilder_fused_arm (emitPrim .bool) rfl (by simp [staticSize])
-        (by simp [emitVal]) v
+      exact (ebFused (emitPrim .bool) rfl (by simp [staticSize]) (by simp [emitVal]) v)
   | .array (.bytesN m), v =>
-      exact encodeBuilder_fused_arm (emitPrim (.bytesN m)) rfl (by simp [staticSize])
-        (by simp [emitVal]) v
+      exact (ebFused (emitPrim (.bytesN m)) rfl (by simp [staticSize]) (by simp [emitVal]) v)
   | .uint _, v | .int _, v | .bool, v | .address, v | .bytesN _, v | .bytes, v | .string, v
   | .fixedArray _ _ _, v | .tuple _ _, v
   | .array .address, v | .array (.array _), v | .array (.fixedArray _ _ _), v
-  | .array (.tuple _ _), v =>
-      exact encodeBuilder_nonarray_arm _ v
+  | .array (.tuple _ _), v => exact ebPlain _ v
 
 /-- **The swap the compiler acts on**: in compiled code the specification
 composition is replaced by the streaming emitter with the `bytes[]`,

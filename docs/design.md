@@ -121,9 +121,14 @@ complete type grammar.
 
 The **runtime layer** (`EvmAbi.Codec`) is the user-facing side:
 `encode` (`ValBA` values → `ByteArray`), `decode` / `decodeStrict`
-(`ByteArray` → `ValBA` values) and `IsCanonical`.  Its encoder is the same
-layout over packed payloads, and `toList_putBA` proves it denotes the spec
-encoder of the denotation, so the `Spec` theorems transport by rewrite.
+(`ByteArray` → `ValBA` values) and `IsCanonical`.  Both directions are the
+specification composed with a materialisation: `decodeBAVal` is `Spec.decode`
+at an offset with the payloads materialised, `encode` is
+`(Spec.encode t (ValBA.toList t v)).toByteArray`.  Each has one implementation
+— the offset walker, the builder walk `encodeBuilder` — that compiled code
+runs through a single `@[csimp]` swap, proved equal to the definition by one
+agreement family.  The `Spec` layer is therefore the only codec definition in
+either direction, and no hand-written walk can fall out of step with it.
 
 ## 3. Core Design
 
@@ -365,9 +370,27 @@ That is the entire bridge — no mirrored definitions, no mutual induction
 relating them.  Every result about `Spec.encode` transports by rewriting, so
 `decode_encodeByteArray`, `decode_encodeByteArray_static`,
 `isCanonical_encodeByteArray` and `decodeStrict_encodeByteArray` are three
-lines each in `Spec/Strict.lean`.  The runtime encoder over `ValBA` is the
-same layout with `chunk` leaves, and `toList_putBA` gives the analogous
-bridge to `Spec.encode` (`EvmAbi.Codec`).
+lines each in `Spec/Strict.lean`.
+
+The runtime entry point over `ValBA` is the same specification, materialised:
+
+```lean
+def encode (t : Ty) (v : ValBA t) : ByteArray :=
+  (Spec.encode t (ValBA.toList t v)).toByteArray
+```
+
+so the runtime capstones (`decodeStrict_encode`, `isCanonical_iff`, …) are
+statements about `encode` that go straight to the `Spec` theorems, with no
+transport layer under them.  The *implementation* is the builder walk
+`encodeBuilder t v = (putBA t v).run` — the same layout with `chunk` leaves,
+and `toList_putBA` the analogue of `data_toList_run`.  The two are related by
+one line, `encodeBuilder_eq`, which follows from `run_eq_toByteArray` and
+`toList_putBA`; the streaming emitter `encodeFast` is swapped in for the
+definition by `@[csimp] encode_eq_fast`, which routes through the walk
+(`encodeBuilder_eq_fast`, the renamed `encode_eq_fast`).  Measured as
+proof bodies, the encoder-side agreement is one 1-line bridge against
+`Spec.encode`, and the walk's `toList_putBA` family is what it always was
+(unchanged — see §3.7's ledger and `docs/spike-59-encoder.md`).
 
 The one place the layout touches the builder's *representation* rather than
 its denotation is `Part.headSize`/`tailSize` and `putHeads`, which read the
@@ -378,6 +401,33 @@ Measured by `Bench.lean` (compiled; the win rests on the `@[extern]`
 `ByteArray` primitives, so interpreted runs show the opposite): 2.9× on flat
 `bytes[]` values, and 16×/53× at tuple nesting depth 50/200, where the
 specification encoder is quadratic and the builder linear.
+
+The runtime entry point (`EvmAbi.Codec`) changed shape in #59, and it is the
+same move #57 made for the decoder: `encode` *is* the specification
+composition, and the builder walk is an implementation.
+
+```lean
+def encode        (t : Ty) (v : ValBA t) : ByteArray :=
+  (Spec.encode t (ValBA.toList t v)).toByteArray
+def encodeBuilder (t : Ty) (v : ValBA t) : ByteArray := (putBA t v).run
+theorem encodeBuilder_eq (t : Ty) (v : ValBA t) : encodeBuilder t v = encode t v
+```
+
+The walk's one correctness statement is `toList_putBA` — it denotes
+`Spec.encode` of the denotation — and `encodeBuilder_eq` is the one-line
+bridge that turns it into the definition (`run_eq_toByteArray`, then
+`congrArg List.toByteArray (toList_putBA …)`).  Every theorem that used to
+need the walk to *be* `encode` now either rewrites through that bridge once or
+goes straight to the `Spec` theorem it is about: the runtime capstones
+(`decodeStrict_encode`, `encode_of_decodeStrict`, the two characterizations)
+go through `decodeStrictBA_encodeByteArray` / `encodeByteArray_of_decodeStrictBA`,
+which are `Spec`-to-`Spec` and mention neither walk.  In the compiler,
+`run_eq_encode` follows the definition by rewriting the goal to
+`(putBA t v).run` (`← encodeBuilder_eq, encodeBuilder`) — the same place it
+used `rw [encode]` before.
+
+The proof-body budget is in `docs/spike-59-encoder.md`, with the alternatives
+that were measured and not taken.
 
 ### 3.8 The ABI Compiler (`Compile.lean`, `Compile/Decode.lean`, `Compile/Meta.lean`)
 
@@ -730,9 +780,11 @@ A cheaper variant was tried and not taken: keep `decodeBA` as a two-line
 wins back the transport lines, but keeps a proof-only layer standing in for the
 specification — exactly what this work set out to delete — and routes every
 downstream transport through two hops (walker → composition → `Spec.decode`)
-instead of through one definition.  The encoder side is closed too: `toList_putBA` proves `putBA`
-denotes `Spec.put` of the denotation, so the runtime `encode` is byte-for-byte
-the spec encoding of the same value.
+instead of through one definition.  The encoder side got the same treatment in
+#59: `encode` is `(Spec.encode t (ValBA.toList t v)).toByteArray`, the builder
+walk is `encodeBuilder`, and `encodeBuilder_eq` is the one-line bridge — the
+same shape, and the same rejected variants, as the decoder's (numbers in
+`docs/spike-59-encoder.md`).
 
 Measured on flat `bytes[]` (500/2000 elements, same machine): `Spec.decodeStrict`
 1118/4436 µs → **82/338 µs** (≈13×, at parity with go-ethereum's

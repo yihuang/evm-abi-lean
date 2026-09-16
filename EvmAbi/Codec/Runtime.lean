@@ -8,9 +8,13 @@ import EvmAbi.ValBA
 The runtime codec users run: `encode` (`ValBA` values into a `ByteArray`),
 `decode` / `decodeStrict` (`ByteArray` into `ValBA` values), and
 `IsCanonical`.  The list-based specification codec lives in
-`EvmAbi.Spec`; the runtime decoder *is* a composition of it (see
-`EvmAbi.Codec.ByteArray`), and the encoder is paired with `toList_putBA`, so
-nothing is reproved.
+`EvmAbi.Spec`; both directions *are* a composition of it — the decoder at an
+offset (see `EvmAbi.Codec.ByteArray`), the encoder as
+`(Spec.encode t (ValBA.toList t v)).toByteArray`.  The builder walk
+`encodeBuilder` (with `putBA` under it) is the encoder's *implementation*, and
+`toList_putBA` its whole correctness argument: one family says the walk runs
+what the definition specifies, and `encodeBuilder_eq` is the one-line bridge
+between them.
 
 The capstones at the end — `decodeStrict_encode`, `encode_of_decodeStrict`,
 `decodeStrict_eq_some_iff`, `isCanonical_iff` — are the `Spec` capstones

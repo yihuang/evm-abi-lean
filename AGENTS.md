@@ -26,12 +26,15 @@ API.
 
 The **runtime layer** (`EvmAbi.Codec`) is what users run: `encode`
 over `ValBA` values into a `ByteArray`, `decode` / `decodeStrict` over a
-`ByteArray` into `ValBA` values, and `IsCanonical`.  It is tied to the spec
-by `toList_putBA` (runtime encoder denotes the spec encoder of the
-denotation) and `ValBA.toList`; the runtime decoder is *defined* as
-`Spec.decode` at the offset (`ValBA.ofList` materialises the payloads), and
-the offset walker that compiled code runs is swapped in by `@[csimp]` with
-one agreement family against that definition as its proof.
+`ByteArray` into `ValBA` values, and `IsCanonical`.  Both directions *are* a
+specification composition: the runtime decoder is `Spec.decode` at the offset
+(`ValBA.ofList` materialises the payloads) and `encode` is
+`(Spec.encode t (ValBA.toList t v)).toByteArray`.  Each has one implementation
+— the offset walker `decodeBAValFast`/`decodeBAValFused`, the builder walk
+`encodeBuilder` — tied to the definition by one agreement family
+(`decodeBAValFast_eq_spec`, `toList_putBA`) and swapped in for compiled code
+by `@[csimp]` (`decodeBAVal_eq_fused`, `encode_eq_fast`; the walk bridges to
+the definition through `encodeBuilder_eq`).
 `EvmAbi.Packed` (`decodePacked`) mirrors the codec shape — a `Builder`
 encoder (`putPacked`) and `Get2` walkers (`decodePackedElem` /
 `decodePackedTuple`) — and reads array elements via the bound-free static
