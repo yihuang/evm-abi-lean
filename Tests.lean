@@ -1094,6 +1094,44 @@ abi_decoder justBytesDec "bytes"
 
 example : (justBytesDec (encode .bytes ⟨⟨#[1, 2]⟩, by decide⟩)).isSome := by native_decide
 
+/-! ### the direct element readers
+
+`Compile.Meta.directReader?` has a branch per primitive element type, and a
+branch no signature asks for is never elaborated.  One codec asks for each, as
+`T[]` and as `T[n]`. -/
+
+abi_codec primArrays
+  "(int64[], address[], bytes4[], bool[], uint8[], int256[2], address[2], bytes32[2])"
+
+def primArraysVal : ValBA primArrays.ty :=
+  (⟨[ValBA.intMk (-9) (by decide), ValBA.intMk 9 (by decide)], by decide⟩,
+    ⟨[⟨(List.replicate 20 (0xab : UInt8)).toByteArray, by decide⟩], by decide⟩,
+    ⟨[⟨⟨#[1, 2, 3, 4]⟩, by decide⟩], by decide⟩,
+    ⟨[true, false], by decide⟩,
+    ⟨[⟨255, by decide⟩], by decide⟩,
+    ⟨[ValBA.intMk (-1) (by decide), ValBA.intMk 5 (by decide)], by decide⟩,
+    ⟨[⟨(List.replicate 20 (1 : UInt8)).toByteArray, by decide⟩,
+      ⟨(List.replicate 20 (2 : UInt8)).toByteArray, by decide⟩], by decide⟩,
+    ⟨[⟨⟨Array.replicate 32 7⟩, by decide⟩, ⟨⟨Array.replicate 32 8⟩, by decide⟩], by decide⟩,
+    ())
+
+example : (primArrays.decodeStrict (primArrays.encode primArraysVal)).isSome := by native_decide
+
+-- and reject a word the element type does not admit
+abi_decoder boolArr "bool[]"
+abi_decoder int8Arr "int8[]"
+abi_decoder addrArr "address[]"
+
+/-- A one-element `T[]`: the length word `1`, then `w`. -/
+def oneElem (w : List UInt8) : ByteArray := (encodeUint 1 ++ w).toByteArray
+
+example : (boolArr (oneElem (encodeUint 1))).isSome := by native_decide
+example : (boolArr (oneElem (encodeUint 2))).isNone := by native_decide
+example : (int8Arr (oneElem (encodeUint 127))).isSome := by native_decide
+example : (int8Arr (oneElem (encodeUint 128))).isNone := by native_decide
+example : (addrArr (oneElem (encodeUint (2 ^ 160 - 1)))).isSome := by native_decide
+example : (addrArr (oneElem (encodeUint (2 ^ 160)))).isNone := by native_decide
+
 /-! ### the command's own failure paths
 
 A string that is not an ABI type is a compile-time error *at the string*, and
