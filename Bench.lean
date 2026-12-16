@@ -127,14 +127,16 @@ def wideWord : ValBA (.uint 32) :=
 `uint` values in practice look like. -/
 def smallWord : ValBA (.uint 32) := ⟨12345, by decide⟩
 
-def wideInt : ValBA (.int 32) :=
-  ⟨wideWord.val, by decide⟩
+/-! The `int` values are built from `Int`s through `ValBA.ofList`, which every
+`ValBA` representation has: the merge base must build this file too. -/
 
-/-- A small negative `int256` — `-1` and friends are common ABI arguments and
-take the all-ones fast path rather than the 256-bit `Nat` one. -/
-def negSmallInt : ValBA (.int 32) :=
-  ⟨⟨0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff⟩,
-    by decide⟩
+def wideInt : ValBA (.int 32) :=
+  ValBA.ofList (.int 32)
+    ⟨0x123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0, by decide⟩
+
+/-- A small negative `int256`: `-1` and friends are common ABI arguments, and
+the word is all ones. -/
+def negSmallInt : ValBA (.int 32) := ValBA.ofList (.int 32) ⟨-1, by decide⟩
 
 /-- A real 160-bit address.  `0xdead` would leave `Nat` unboxed and hide the
 cost this row exists to watch. -/
@@ -166,12 +168,11 @@ def val128 : ValBA (.uint 16) :=
 
 /-- A positive `int128` above `2 ^ 64`. -/
 def posInt128 : ValBA (.int 16) :=
-  ⟨⟨0, 0, 0x123456789abcdef0, 0x123456789abcdef0⟩, by decide⟩
+  ValBA.ofList (.int 16) ⟨0x123456789abcdef0123456789abcdef0, by decide⟩
 
 /-- A negative `int128` below `-2 ^ 64`. -/
 def negInt128 : ValBA (.int 16) :=
-  ⟨⟨0xffffffffffffffff, 0xffffffffffffffff, 0xedcba9876543210f, 0xedcba98765432110⟩,
-    by decide⟩
+  ValBA.ofList (.int 16) ⟨-0x123456789abcdef0123456789abcdef0, by decide⟩
 
 /-- `nest k = (bytes, (bytes, …))`, `k` tuples deep — the dynamic general
 path, where go-ethereum's re-append is `O(n · d)` and the size tree is not. -/

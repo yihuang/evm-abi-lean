@@ -103,12 +103,11 @@ jobs:
 
       # Every accumulator is marked linear (`emptyLinear`), so a write that
       # would have to copy panics under `LEAN_ABORT_ON_NONLINEAR=1` instead of
-      # regressing quietly.  One rep per bench row touches every encoder arm;
-      # `lake test` covers the `#eval`/`native_decide` encode-decode paths.
+      # regressing quietly.  One rep per bench row touches every encoder arm.
+      # `Tests` is checked by the build workflow, which sets the variable for
+      # the whole job: here `lean-action` has already built it without one.
       - name: Linear writes
-        run: |
-          LEAN_ABORT_ON_NONLINEAR=1 /tmp/head --once > /dev/null
-          LEAN_ABORT_ON_NONLINEAR=1 lake test
+        run: LEAN_ABORT_ON_NONLINEAR=1 /tmp/head --once > /dev/null
 
       - name: Instructions per row
         id: cg
