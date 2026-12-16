@@ -518,68 +518,6 @@ theorem data_toList_emitWord (acc : ByteArray) (w : UInt256) :
       simp only [UInt64.toNat_zero, hz, List.replicate_append_replicate, List.append_assoc]
   · next _ => rw [UInt256.pushBE_eq, hb]
 
-/-- A constant 32 bytes of `0xFF`: the top three limbs of a small negative
-word, so the grow fills them in. -/
-def ffBuf : ByteArray := (List.replicate 32 (255 : UInt8)).toByteArray
-
-theorem data_toList_ffBuf : ffBuf.data.toList = List.replicate 32 (UInt8.ofNat 255) :=
-  List.toList_data_toByteArray
-
-/-- Advance the size by a word of `0xFF` instead of zeros. -/
-def growWordFF (acc : ByteArray) : ByteArray :=
-  ffBuf.copySlice 0 acc acc.size 32 false
-
-theorem size_data_ffBuf : ffBuf.data.size = 32 := by
-  rw [← Array.length_toList, data_toList_ffBuf, List.length_replicate]
-
-theorem data_toList_growWordFF (acc : ByteArray) :
-    (growWordFF acc).data.toList = acc.data.toList ++ List.replicate 32 (UInt8.ofNat 255) := by
-  have hsz : acc.size = acc.data.size := rfl
-  have htake : List.take 32 ffBuf.data.toList = List.replicate 32 (UInt8.ofNat 255) :=
-    List.take_of_length_le (by rw [data_toList_ffBuf]; exact Nat.le_refl 32)
-  simp only [growWordFF, ByteArray.copySlice, hsz, Nat.zero_add, Nat.sub_zero, htake,
-    size_data_ffBuf, Nat.min_eq_left (Nat.le_refl 32),
-    Array.toList_append, Array.toList_extract, List.extract_eq_take_drop, List.drop_zero]
-  rw [List.take_of_length_le (Nat.le_of_eq Array.length_toList),
-    show acc.data.size - (acc.data.size + 32) = 0 from by omega, List.take_zero,
-    List.append_nil]
-
-theorem size_growWordFF (acc : ByteArray) : (growWordFF acc).size = acc.size + 32 := by
-  rw [ByteArray.size_eq_toList_length, data_toList_growWordFF, List.length_append,
-    List.length_replicate, ← ByteArray.size_eq_toList_length]
-
-/-- A small negative word: 24 bytes of `0xFF` and the low limb `2^64 - m`,
-negated in `UInt64` — computing `2 ^ 64 - m` as a `Nat` is a bignum
-subtraction on a two-limb constant (measured ~280 ns, 5× the whole word). -/
-def emitNegSmallWord (acc : ByteArray) (m : Nat) : ByteArray :=
-  let g := growWordFF acc
-  setBELimb (0 - UInt64.ofNat m) g (g.size - 8) (by
-    have hg : g.size = acc.size + 32 := size_growWordFF acc
-    omega)
-
-theorem toNat_zero_sub_ofNat {m : Nat} (h1 : 1 ≤ m) (h2 : m ≤ 2 ^ 64) :
-    (0 - UInt64.ofNat m).toNat = 2 ^ 64 - m := by
-  rw [UInt64.toNat_sub, UInt64.toNat_ofNat', UInt64.toNat_zero, Nat.add_zero]
-  rcases Nat.lt_or_ge m (2 ^ 64) with h | h
-  · rw [Nat.mod_eq_of_lt h]
-    rw [Nat.mod_eq_of_lt (by omega)]
-  · have hm : m = 2 ^ 64 := by omega
-    subst hm
-    simp
-
-theorem data_toList_emitNegSmallWord (acc : ByteArray) {m : Nat} (h1 : 1 ≤ m)
-    (h2 : m ≤ 2 ^ 64) :
-    (emitNegSmallWord acc m).data.toList
-      = acc.data.toList ++ List.replicate 24 (UInt8.ofNat 255) ++ encodeBEU 8 (2 ^ 64 - m) := by
-  have hg : (growWordFF acc).size = acc.size + 32 := size_growWordFF acc
-  have hlen : acc.data.toList.length = acc.size :=
-    (ByteArray.size_eq_toList_length acc).symm
-  rw [emitNegSmallWord, Chunks.data_toList_setBELimb, data_toList_growWordFF,
-    show (growWordFF acc).size - 8 = acc.size + 24 by omega,
-    show acc.size + 24 + 8 = acc.size + 32 by omega, toNat_zero_sub_ofNat h1 h2,
-    ← hlen, List.take_length_add_append 24, List.drop_length_add_append 32]
-  simp
-
 /-- Zero runs by copy: a full buffer at a time, then the remainder. -/
 def emitZerosFast (acc : ByteArray) (n : Nat) : ByteArray :=
   if n ≤ 32 then pushZeros32 acc n
@@ -645,43 +583,6 @@ computed — only copied. -/
 theorem encodeBEU_pad {k n : Nat} (h : n < 256 ^ k) (m : Nat) :
     encodeBEU (k + m) n = List.replicate m 0 ++ encodeBEU k n := by
   rw [encodeBEU_add k m n, Nat.div_eq_of_lt h, encodeBEU_zero]
-
-/-- `k` bytes of `0xFF`: the width-`k` encoding of `256 ^ k - 1`. -/
-theorem encodeBEU_all_ones : ∀ k : Nat,
-    encodeBEU k (256 ^ k - 1) = List.replicate k (UInt8.ofNat 255)
-  | 0 => rfl
-  | k + 1 => by
-      rw [encodeBEU_succ]
-      have hsplit : 256 ^ (k + 1) - 1 = 256 * (256 ^ k - 1) + 255 := by
-        have h1 : 1 ≤ 256 ^ k := Nat.one_le_pow _ _ (by decide)
-        rw [Nat.pow_succ]
-        omega
-      rw [hsplit, Nat.mul_add_div (by decide : 0 < 256), Nat.mul_add_mod,
-        Nat.div_eq_of_lt (by decide : 255 < 256), Nat.add_zero, encodeBEU_all_ones k,
-        List.replicate_succ']
-
-/-- The width-32 encoding of `2^256 - m` for a small `m`: borrowing through
-the top three limbs leaves 24 bytes of `0xFF` and the low limb `2^64 - m`. -/
-theorem encodeBEU_sub_small {m : Nat} (h1 : 1 ≤ m) (h2 : m ≤ 2 ^ 64) :
-    encodeBEU 32 (2 ^ 256 - m)
-      = List.replicate 24 (UInt8.ofNat 255) ++ encodeBEU 8 (2 ^ 64 - m) := by
-  have h256 : (256 : Nat) ^ 8 = 2 ^ 64 := by
-    rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_mul]
-  have hsplit : 2 ^ 256 - m = 2 ^ 64 * (2 ^ 192 - 1) + (2 ^ 64 - m) := by
-    have hpow : (2 : Nat) ^ 256 = 2 ^ 64 * 2 ^ 192 := by rw [← Nat.pow_add]
-    have hsub : 2 ^ 64 * (2 ^ 192 - 1) = 2 ^ 64 * 2 ^ 192 - 2 ^ 64 := by
-      rw [Nat.mul_sub, Nat.mul_one]
-    have hpos : 1 ≤ 2 ^ 192 := Nat.one_le_pow _ _ (by decide)
-    omega
-  have hdiv : (2 ^ 256 - m) / (256 : Nat) ^ 8 = 2 ^ 192 - 1 := by
-    rw [h256, hsplit, Nat.mul_add_div (by decide : 0 < 2 ^ 64),
-      Nat.div_eq_of_lt (by omega), Nat.add_zero]
-  have hlow : (2 ^ 256 - m) % (256 : Nat) ^ 8 = 2 ^ 64 - m := by
-    rw [h256, hsplit, Nat.mul_comm (2 ^ 64) (2 ^ 192 - 1),
-      Nat.mul_add_mod_of_lt (by omega)]
-  rw [show (32 : Nat) = 8 + 24 from rfl, encodeBEU_add 8 24, hdiv, encodeBEU_all_ones 24,
-    show (256 : Nat) ^ 8 = 2 ^ 64 from h256,
-    ← encodeBEU_mod_of_dvd (len := 8) (m := 2 ^ 64) (n := 2 ^ 256 - m) (Nat.dvd_refl _), hlow]
 
 /-- A 32-byte big-endian word whose value fits in eight bytes: the 24 leading
 zeros copied in one `copySlice`, then the single `UInt64` chunk that can be

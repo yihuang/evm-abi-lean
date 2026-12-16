@@ -190,178 +190,27 @@ theorem limbFitsZero_true (x : UInt64) (n : Nat) (hn : n ≤ 64) :
 @[inline] def uintFitsBits (k : Nat) (w : UInt256) : Bool :=
   uintFitsLimbs k w.l0 w.l1 w.l2 w.l3
 
-theorem mul_pow_add_lt {a b s k : Nat} (hb : b < 2 ^ s) (hk : s ≤ k) :
-    a * 2 ^ s + b < 2 ^ k ↔ a < 2 ^ (k - s) := by
-  have hpow : 2 ^ k = 2 ^ (k - s) * 2 ^ s := by
-    rw [← Nat.pow_add, Nat.sub_add_cancel hk]
-  constructor
-  · intro h
-    by_cases ha : a < 2 ^ (k - s)
-    · exact ha
-    · have hge : 2 ^ (k - s) * 2 ^ s ≤ a * 2 ^ s :=
-        Nat.mul_le_mul_right _ (Nat.le_of_not_lt ha)
-      rw [hpow] at h
-      omega
-  · intro ha
-    have hsucc : a + 1 ≤ 2 ^ (k - s) := Nat.succ_le_of_lt ha
-    have hmul : (a + 1) * 2 ^ s ≤ 2 ^ (k - s) * 2 ^ s :=
-      Nat.mul_le_mul_right _ hsucc
-    rw [Nat.succ_mul] at hmul
-    rw [hpow]
+/-- Splitting off the low limb: `a * 2 ^ 64 + b` fits in `k` bits exactly when
+`a` fits in the bits above the limb and `b` in the limb's share of them. -/
+theorem limb_split_lt {a b k : Nat} (hb : b < 2 ^ 64) :
+    a * 2 ^ 64 + b < 2 ^ k ↔ a < 2 ^ (k - 64) ∧ b < 2 ^ min k 64 := by
+  by_cases hk : 64 ≤ k
+  · have : 2 ^ k = 2 ^ (k - 64) * 2 ^ 64 := by rw [← Nat.pow_add, Nat.sub_add_cancel hk]
+    rw [Nat.min_eq_right hk]
     omega
-
-theorem mul64_add_lt_high {a b k : Nat} (hb : b < 2 ^ 64) (hk : k ≤ 64) :
-    a * 2 ^ 64 + b < 2 ^ k ↔ a = 0 ∧ b < 2 ^ k := by
-  have hle : 2 ^ k ≤ 2 ^ 64 := Nat.pow_le_pow_right (by omega) hk
-  constructor
-  · intro h
-    have ha : a = 0 := by
-      by_cases hz : a = 0
-      · exact hz
-      · have hpos : 1 ≤ a := Nat.succ_le_of_lt (Nat.pos_of_ne_zero hz)
-        have : 2 ^ 64 ≤ a * 2 ^ 64 := by
-          simpa using Nat.mul_le_mul_right (2 ^ 64) hpos
-        omega
-    exact ⟨ha, by rw [ha] at h; omega⟩
-  · rintro ⟨rfl, hb'⟩
-    simpa using hb'
-
-theorem limb_zero_eq {x : UInt64} (h : x.toNat < 2 ^ 0) : x.toNat = 0 := by omega
+  · have : 2 ^ k ≤ 2 ^ 64 := Nat.pow_le_pow_right (by omega) (by omega)
+    rw [Nat.min_eq_left (by omega), show k - 64 = 0 by omega, Nat.pow_zero]
+    omega
 
 theorem uintFitsBits_true {k : Nat} (hk : k ≤ 256) (w : UInt256) :
     uintFitsBits k w = true ↔ w.toNat < 2 ^ k := by
-  have h3 := UInt64.toNat_lt w.l3
-  have h2 := UInt64.toNat_lt w.l2
-  have h1 := UInt64.toNat_lt w.l1
-  have h0 := UInt64.toNat_lt w.l0
-  have hnat := UInt256.toNat_eq_limbs w
   unfold uintFitsBits uintFitsLimbs
   simp only [Bool.and_eq_true]
-  by_cases hk64 : k ≤ 64
-  · have m0 : min (k - 192) 64 = 0 := by omega
-    have m1 : min (k - 128) 64 = 0 := by omega
-    have m2 : min (k - 64) 64 = 0 := by omega
-    have m3 : min k 64 = k := by omega
-    rw [m0, m1, m2, m3]
-    have hsplit1 : ((w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) * 2 ^ 64
-        + w.l3.toNat < 2 ^ k ↔
-        ((w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) = 0 ∧ w.l3.toNat < 2 ^ k :=
-      mul64_add_lt_high h3 hk64
-    have hsplit2 : (w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat = 0 ↔
-        w.l0.toNat * 2 ^ 64 + w.l1.toNat = 0 ∧ w.l2.toNat = 0 := by
-      constructor <;> intro h <;> omega
-    have hsplit3 : w.l0.toNat * 2 ^ 64 + w.l1.toNat = 0 ↔ w.l0.toNat = 0 ∧ w.l1.toNat = 0 := by
-      constructor <;> intro h <;> omega
-    constructor
-    · rintro ⟨⟨⟨h0z, h1z⟩, h2z⟩, h3f⟩
-      have h0n := (limbFitsZero_true w.l0 0 (by omega)).mp h0z
-      have h1n := (limbFitsZero_true w.l1 0 (by omega)).mp h1z
-      have h2n := (limbFitsZero_true w.l2 0 (by omega)).mp h2z
-      have h3n := (limbFitsZero_true w.l3 k (by omega)).mp h3f
-      have e0 := limb_zero_eq h0n; have e1 := limb_zero_eq h1n; have e2 := limb_zero_eq h2n
-      rw [hnat, hsplit1]
-      refine ⟨?_, h3n⟩
-      exact (hsplit2).mpr ⟨(hsplit3).mpr ⟨e0, e1⟩, e2⟩
-    · intro hw
-      rw [hnat, hsplit1] at hw
-      have h3n := hw.2
-      have h2z : w.l2.toNat = 0 := (hsplit2.mp hw.1).2
-      have h01 := hsplit3.mp (hsplit2.mp hw.1).1
-      refine ⟨⟨⟨(limbFitsZero_true w.l0 0 (by omega)).mpr (by omega),
-        (limbFitsZero_true w.l1 0 (by omega)).mpr (by omega)⟩,
-        (limbFitsZero_true w.l2 0 (by omega)).mpr (by omega)⟩,
-        (limbFitsZero_true w.l3 k (by omega)).mpr h3n⟩
-  · by_cases hk128 : k ≤ 128
-    · have m0 : min (k - 192) 64 = 0 := by omega
-      have m1 : min (k - 128) 64 = 0 := by omega
-      have m2 : min (k - 64) 64 = k - 64 := by omega
-      have m3 : min k 64 = 64 := by omega
-      rw [m0, m1, m2, m3]
-      have h3t : limbFitsZero w.l3 64 = true := (limbFitsZero_true w.l3 64 (by omega)).mpr h3
-      have hs1 : ((w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) * 2 ^ 64
-          + w.l3.toNat < 2 ^ k ↔
-          ((w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) < 2 ^ (k - 64) :=
-        mul_pow_add_lt h3 (by omega)
-      have hk64' : k - 64 ≤ 64 := by omega
-      have hs2 : (w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat < 2 ^ (k - 64) ↔
-          w.l0.toNat * 2 ^ 64 + w.l1.toNat = 0 ∧ w.l2.toNat < 2 ^ (k - 64) :=
-        mul64_add_lt_high h2 hk64'
-      have hs3 : w.l0.toNat * 2 ^ 64 + w.l1.toNat = 0 ↔ w.l0.toNat = 0 ∧ w.l1.toNat = 0 := by
-        constructor <;> intro h <;> omega
-      constructor
-      · rintro ⟨⟨⟨h0z, h1z⟩, h2f⟩, _⟩
-        have h0n := (limbFitsZero_true w.l0 0 (by omega)).mp h0z
-        have h1n := (limbFitsZero_true w.l1 0 (by omega)).mp h1z
-        have h2n := (limbFitsZero_true w.l2 (k - 64) (by omega)).mp h2f
-        have e0 := limb_zero_eq h0n; have e1 := limb_zero_eq h1n
-        rw [hnat, hs1, hs2]
-        exact ⟨hs3.mpr ⟨e0, e1⟩, h2n⟩
-      · intro hw
-        rw [hnat, hs1, hs2] at hw
-        have h01 := hs3.mp hw.1
-        have h2n := hw.2
-        refine ⟨⟨⟨(limbFitsZero_true w.l0 0 (by omega)).mpr (by omega),
-          (limbFitsZero_true w.l1 0 (by omega)).mpr (by omega)⟩,
-          (limbFitsZero_true w.l2 (k - 64) (by omega)).mpr h2n⟩, h3t⟩
-    · by_cases hk192 : k ≤ 192
-      · have m0 : min (k - 192) 64 = 0 := by omega
-        have m1 : min (k - 128) 64 = k - 128 := by omega
-        have m2 : min (k - 64) 64 = 64 := by omega
-        have m3 : min k 64 = 64 := by omega
-        rw [m0, m1, m2, m3]
-        have h2t : limbFitsZero w.l2 64 = true := (limbFitsZero_true w.l2 64 (by omega)).mpr h2
-        have h3t : limbFitsZero w.l3 64 = true := (limbFitsZero_true w.l3 64 (by omega)).mpr h3
-        have hs1 : ((w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) * 2 ^ 64
-            + w.l3.toNat < 2 ^ k ↔
-            ((w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) < 2 ^ (k - 64) :=
-          mul_pow_add_lt h3 (by omega)
-        have hs2 : (w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat < 2 ^ (k - 64) ↔
-            w.l0.toNat * 2 ^ 64 + w.l1.toNat < 2 ^ (k - 128) :=
-          mul_pow_add_lt h2 (by omega)
-        have hs3 : w.l0.toNat * 2 ^ 64 + w.l1.toNat < 2 ^ (k - 128) ↔
-            w.l0.toNat = 0 ∧ w.l1.toNat < 2 ^ (k - 128) :=
-          mul64_add_lt_high h1 (by omega)
-        constructor
-        · rintro ⟨⟨⟨h0z, h1f⟩, _⟩, _⟩
-          have h0n := (limbFitsZero_true w.l0 0 (by omega)).mp h0z
-          have h1n := (limbFitsZero_true w.l1 (k - 128) (by omega)).mp h1f
-          have e0 := limb_zero_eq h0n
-          rw [hnat, hs1, hs2, hs3]
-          exact ⟨e0, h1n⟩
-        · intro hw
-          rw [hnat, hs1, hs2, hs3] at hw
-          refine ⟨⟨⟨(limbFitsZero_true w.l0 0 (by omega)).mpr (by omega),
-            (limbFitsZero_true w.l1 (k - 128) (by omega)).mpr hw.2⟩, h2t⟩, h3t⟩
-      · have m0 : min (k - 192) 64 = k - 192 := by omega
-        have m1 : min (k - 128) 64 = 64 := by omega
-        have m2 : min (k - 64) 64 = 64 := by omega
-        have m3 : min k 64 = 64 := by omega
-        rw [m0, m1, m2, m3]
-        have h1t : limbFitsZero w.l1 64 = true := (limbFitsZero_true w.l1 64 (by omega)).mpr h1
-        have h2t : limbFitsZero w.l2 64 = true := (limbFitsZero_true w.l2 64 (by omega)).mpr h2
-        have h3t : limbFitsZero w.l3 64 = true := (limbFitsZero_true w.l3 64 (by omega)).mpr h3
-        have hs1 : ((w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) * 2 ^ 64
-            + w.l3.toNat < 2 ^ k ↔
-            ((w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) < 2 ^ (k - 64) :=
-          mul_pow_add_lt h3 (by omega)
-        have hs2 : (w.l0.toNat * 2 ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat < 2 ^ (k - 64) ↔
-            w.l0.toNat * 2 ^ 64 + w.l1.toNat < 2 ^ (k - 128) :=
-          mul_pow_add_lt h2 (by omega)
-        have hs3' : w.l0.toNat * 2 ^ 64 + w.l1.toNat < 2 ^ (k - 128) ↔
-            w.l0.toNat < 2 ^ ((k - 128) - 64) :=
-          mul_pow_add_lt (a := w.l0.toNat) (b := w.l1.toNat) (s := 64) (k := k - 128) h1 (by omega)
-        have hexp : (k - 128) - 64 = k - 192 := by omega
-        have hs3 : w.l0.toNat * 2 ^ 64 + w.l1.toNat < 2 ^ (k - 128) ↔
-            w.l0.toNat < 2 ^ (k - 192) := by rwa [hexp] at hs3'
-        constructor
-        · rintro ⟨⟨⟨h0f, _⟩, _⟩, _⟩
-          have h0n := (limbFitsZero_true w.l0 (k - 192) (by omega)).mp h0f
-          rw [hnat, hs1, hs2, hs3]
-          exact h0n
-        · intro hw
-          rw [hnat, hs1, hs2, hs3] at hw
-          exact ⟨⟨⟨(limbFitsZero_true w.l0 (k - 192) (by omega)).mpr hw,
-            h1t⟩, h2t⟩, h3t⟩
+  rw [limbFitsZero_true _ _ (Nat.min_le_right _ _), limbFitsZero_true _ _ (Nat.min_le_right _ _),
+    limbFitsZero_true _ _ (Nat.min_le_right _ _), limbFitsZero_true _ _ (Nat.min_le_right _ _),
+    UInt256.toNat_eq_limbs w, limb_split_lt (UInt64.toNat_lt w.l3),
+    limb_split_lt (UInt64.toNat_lt w.l2), limb_split_lt (UInt64.toNat_lt w.l1)]
+  simp only [Nat.sub_sub, Nat.reduceAdd, Nat.min_eq_left (by omega : k - 192 ≤ 64)]
 
 private def notWord (w : UInt256) : UInt256 :=
   ⟨~~~w.l0, ~~~w.l1, ~~~w.l2, ~~~w.l3⟩

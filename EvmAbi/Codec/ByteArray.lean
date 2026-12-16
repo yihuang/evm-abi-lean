@@ -380,59 +380,12 @@ private theorem decodeAddressBA_window_eq (ba : ByteArray) (off : Nat) :
         ite_eq_right (fun h => h2 h.2)]
   · rw [ite_eq_right (fun h => h1 (hlen.mp h.1)), ite_eq_right (fun h => h1 h.1)]
 
-/-- A decoded `int` is a 32-byte two's-complement word: `-2 ^ 255 ≤ i < 2 ^ 255`. -/
-theorem decodeIntBA_bounds {ba : ByteArray} {off : Nat} {i : Int}
-    (h : decodeIntBA ba off = some i) :
-    -((2 ^ 255 : Nat) : Int) ≤ i ∧ i < ((2 ^ 255 : Nat) : Int) := by
-  unfold decodeIntBA at h
-  cases hq : decodeUintBA ba off with
-  | none => rw [hq] at h; simp at h
-  | some n =>
-      rw [hq] at h
-      have hnlt : n < 2 ^ 256 := natAtBA_lt hq
-      simp only [Option.map_some, Option.some.injEq] at h
-      subst h
-      by_cases h2 : n < 2 ^ 255
-      · rw [ite_eq_left h2]; omega
-      · rw [ite_eq_right h2]; omega
-
-/-- At width 256 and above the `intM` range holds of every word.  The test
-matters for the same reason it does at `uint`: the bound is
-`2 ^ (bits - 1)` on a *runtime* width — 255 bignum multiplies — so it must not
-be evaluated per element. -/
-theorem intBounds_of_le {m : Width} (hm : 256 ≤ m.bits) {i : Int}
-    (hi : -((2 ^ 255 : Nat) : Int) ≤ i ∧ i < ((2 ^ 255 : Nat) : Int)) :
-    -((2 ^ (m.bits - 1) : Nat) : Int) ≤ i ∧ i < ((2 ^ (m.bits - 1) : Nat) : Int) := by
-  have h255 : (2 ^ 255 : Nat) ≤ 2 ^ (m.bits - 1) :=
-    Nat.pow_le_pow_right (by decide) (by omega)
-  have hcast : ((2 ^ 255 : Nat) : Int) ≤ ((2 ^ (m.bits - 1) : Nat) : Int) := by
-    exact_mod_cast h255
-  omega
-
 /-- The packed `address` payload denotes the list one. -/
 theorem decodeAddressBAVal_eq (ba : ByteArray) (off : Nat) :
     (decodeAddressBAVal ba off).map (fun w => w.data.toList) =
       decodeAddressBA ba off := by
   rw [decodeAddressBAVal, decodeAddressBA_window_eq]
   split <;> simp [windowBA_data_toList]
-/-- A 32-byte word read as a two's-complement `Int`, carrying its own 256-bit
-range — the range is what the word *is*, so no decoding equation is needed to
-build the value. -/
-def intWordAt (ba : ByteArray) (off : Nat) :
-    Option { i : Int // -((2 ^ 255 : Nat) : Int) ≤ i ∧ i < ((2 ^ 255 : Nat) : Int) } :=
-  match wordAtBA ba off with
-  | some w => some ⟨w.toInt, UInt256.toInt_bounds w⟩
-  | none => none
-
-/-- `intWordAt` is `decodeIntBA`, with the range proof attached. -/
-theorem intWordAt_eq (ba : ByteArray) (off : Nat) :
-    (intWordAt ba off).map (fun p => p.1) = decodeIntBA ba off := by
-  have hmap : decodeIntBA ba off = (wordAtBA ba off).map UInt256.toInt := by
-    rw [decodeIntBA, decodeUintBA, ← map_toNat_wordAtBA, Option.map_map]
-    simp only [Function.comp_def]
-    rfl
-  rw [hmap, intWordAt]
-  cases wordAtBA ba off <;> rfl
 
 /-- One signed word: its limbs stay a word, and only the signed width check is
 performed.  The `Int` view is computed solely by `ValBA.toList` at the

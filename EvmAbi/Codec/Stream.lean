@@ -143,10 +143,7 @@ loop compile a copy with the `Ty` match already resolved. -/
 def emitPrim (t : Ty) (acc : ByteArray) (v : ValBA t) : ByteArray :=
   match t, v with
   | .uint _, ⟨w, _⟩ => Chunks.emitWord acc w
-  -- Negative values that fit in a limb are three all-ones limbs and the low
-  -- limb `2^64 - m`, built from the small Nat directly; going through
-  -- `2^256 - m` instead allocates a 256-bit `Nat` and pays three shifts of it
-  -- per word (340 ns against 13).
+  -- an `int` is held as its two's-complement word, so it writes like a `uint`
   | .int _, ⟨w, _⟩ => Chunks.emitWord acc w
   -- Two constant words rather than a zero run and eight stores: a `bool` is
   -- one `copySlice` of whichever 32-byte encoding it is.
