@@ -8,6 +8,12 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # Every runtime accumulator is marked linear (`EvmAbi.emptyLinear`), so a
+      # write that would have to copy panics instead of regressing quietly.
+      # `lake build` executes none of the codec; `lake test` elaborates the
+      # `#eval`/`native_decide` vectors that do.
+      LEAN_ABORT_ON_NONLINEAR: "1"
 
     steps:
       - uses: actions/checkout@v5

@@ -1,5 +1,7 @@
 import Binary.UInt256
 import EvmAbi.Bytes
+import EvmAbi.SignedWord
+import EvmAbi.Ty
 
 /-!
 # EvmAbi.Word
@@ -84,7 +86,10 @@ def natAtBA (ba : ByteArray) (off : Nat) : Option Nat :=
 into a `Nat`.  Every word the decoders read is small — `Ty.Val` bounds each
 length at `2 ^ 64`, and an offset is bounded by a buffer no machine holds — so
 the top three limbs are zero and the answer is the low limb, a machine word.
-The general branch keeps this equal to `natAtBA` on any word at all.
+The general branch rebuilds the `Nat` from the limbs in Horner form — three
+multiplies by `2 ^ 64`, where `decodeBEBytesFrom`'s byte loop is 32 multiplies
+by `256` and 32 adds on a growing bignum (`decode int256[]` is bound by this)
+— and keeps the value equal to `natAtBA` on any word at all.
 
 The limbs have to stay bare `UInt64` locals: assembling a `UInt256` and
 projecting `l3` out of it costs the allocation the bignum accumulation cost,
@@ -95,7 +100,8 @@ and measures as no change. -/
     let b := beWord8At ba (off + 8) (by omega)
     let c := beWord8At ba (off + 16) (by omega)
     let d := beWord8At ba (off + 24) (by omega)
-    some (if a == 0 && b == 0 && c == 0 then d.toNat else decodeBEBytesFrom ba off 32)
+    some (if a == 0 && b == 0 && c == 0 then d.toNat
+      else ((a.toNat * 2 ^ 64 + b.toNat) * 2 ^ 64 + c.toNat) * 2 ^ 64 + d.toNat)
   else none
 
 /-- The fast read is the specified one, so it can replace it in compiled code
@@ -103,21 +109,25 @@ and measures as no change. -/
 @[csimp] theorem natAtBA_eq_natAtBAFast : @natAtBA = @natAtBAFast := by
   funext ba off
   rw [natAtBA, natAtBAFast]
-  by_cases h : off + 32 ≤ ba.size
-  · rw [if_pos h, dif_pos h]
-    -- the four reads are now the limbs of `ofBEByteArrayAt`, by definition
-    show _ = some (if (UInt256.ofBEByteArrayAt ba off h).l0 == 0 &&
-        (UInt256.ofBEByteArrayAt ba off h).l1 == 0 &&
-        (UInt256.ofBEByteArrayAt ba off h).l2 == 0
-      then (UInt256.ofBEByteArrayAt ba off h).l3.toNat else decodeBEBytesFrom ba off 32)
-    by_cases hz : (UInt256.ofBEByteArrayAt ba off h).l0 == 0 &&
-        (UInt256.ofBEByteArrayAt ba off h).l1 == 0 && (UInt256.ofBEByteArrayAt ba off h).l2 == 0
-    · rw [if_pos hz, ← UInt256.toNat_ofBEByteArrayAt ba off h]
+  -- the two shapes agree when the `Nat` is rebuilt from the limbs in Horner form
+  have key : ∀ (w : UInt256),
+      (if w.l0 == 0 && w.l1 == 0 && w.l2 == 0 then w.l3.toNat
+        else ((w.l0.toNat * (2 : Nat) ^ 64 + w.l1.toNat) * 2 ^ 64 + w.l2.toNat) * 2 ^ 64
+          + w.l3.toNat) = w.toNat := by
+    intro w
+    by_cases hz : w.l0 == 0 && w.l1 == 0 && w.l2 == 0
+    · rw [ite_eq_left hz]
       simp only [Bool.and_eq_true, beq_iff_eq] at hz
       rw [UInt256.toNat_eq_limbs, hz.1.1, hz.1.2, hz.2]
       simp
-    · rw [if_neg hz]
-  · rw [if_neg h, dif_neg h]
+    · rw [ite_eq_right hz, UInt256.toNat_eq_limbs]
+  by_cases h : off + 32 ≤ ba.size
+  · rw [ite_eq_left h, dite_eq_left h]
+    refine congrArg Option.some ?_
+    -- the four reads are the limbs of `ofBEByteArrayAt`, by definition
+    rw [← UInt256.toNat_ofBEByteArrayAt ba off h]
+    exact (key (UInt256.ofBEByteArrayAt ba off h)).symm
+  · rw [ite_eq_right h, dite_eq_right h]
 
 /-- **Bridge**: the indexed read is the list read at the same position. -/
 theorem natAtBA_eq (ba : ByteArray) (off : Nat) :
@@ -148,5 +158,137 @@ theorem toNat_lt_two_pow_of_le {m : Nat} (w : UInt256) (hm : 256 ≤ m) :
 /-- A word read out of a `ByteArray` is below `2 ^ 256`, like any word. -/
 theorem natAtBA_lt {ba : ByteArray} {off n : Nat} (h : natAtBA ba off = some n) :
     n < 2 ^ 256 := natAt_lt (by rwa [← natAtBA_eq])
+
+@[inline] def limbFitsZero (x : UInt64) (n : Nat) : Bool :=
+  if n ≥ 64 then true else (x >>> UInt64.ofNat n) == 0
+
+theorem limbFitsZero_true (x : UInt64) (n : Nat) (hn : n ≤ 64) :
+    limbFitsZero x n = true ↔ x.toNat < 2 ^ n := by
+  unfold limbFitsZero
+  by_cases h : n ≥ 64
+  · have h64 : n = 64 := by omega
+    subst h64
+    simpa using UInt64.toNat_lt x
+  · have hnlt : n < 64 := by omega
+    have hnot : ¬ n ≥ 64 := h
+    simp only [hnot, ite_false]
+    rw [beq_iff_eq]
+    have hz : ((x >>> UInt64.ofNat n) = 0) ↔ (x >>> UInt64.ofNat n).toNat = 0 := by
+      constructor
+      · intro hh; rw [hh]; rfl
+      · intro hh; exact (UInt64.toNat_inj).mp (by simpa using hh)
+    have hmod : (UInt64.ofNat n).toNat % 64 = n := by
+      rw [UInt64.toNat_ofNat']; omega
+    rw [hz, UInt64.toNat_shiftRight, hmod, Nat.shiftRight_eq_div_pow,
+      Nat.div_eq_zero_iff_lt (Nat.two_pow_pos n)]
+
+@[inline] def uintFitsLimbs (k : Nat) (l0 l1 l2 l3 : UInt64) : Bool :=
+  limbFitsZero l0 (min (k - 192) 64) &&
+  limbFitsZero l1 (min (k - 128) 64) &&
+  limbFitsZero l2 (min (k - 64) 64) &&
+  limbFitsZero l3 (min k 64)
+
+@[inline] def uintFitsBits (k : Nat) (w : UInt256) : Bool :=
+  uintFitsLimbs k w.l0 w.l1 w.l2 w.l3
+
+/-- Splitting off the low limb: `a * 2 ^ 64 + b` fits in `k` bits exactly when
+`a` fits in the bits above the limb and `b` in the limb's share of them. -/
+theorem limb_split_lt {a b k : Nat} (hb : b < 2 ^ 64) :
+    a * 2 ^ 64 + b < 2 ^ k ↔ a < 2 ^ (k - 64) ∧ b < 2 ^ min k 64 := by
+  by_cases hk : 64 ≤ k
+  · have : 2 ^ k = 2 ^ (k - 64) * 2 ^ 64 := by rw [← Nat.pow_add, Nat.sub_add_cancel hk]
+    rw [Nat.min_eq_right hk]
+    omega
+  · have : 2 ^ k ≤ 2 ^ 64 := Nat.pow_le_pow_right (by omega) (by omega)
+    rw [Nat.min_eq_left (by omega), show k - 64 = 0 by omega, Nat.pow_zero]
+    omega
+
+theorem uintFitsBits_true {k : Nat} (hk : k ≤ 256) (w : UInt256) :
+    uintFitsBits k w = true ↔ w.toNat < 2 ^ k := by
+  unfold uintFitsBits uintFitsLimbs
+  simp only [Bool.and_eq_true]
+  rw [limbFitsZero_true _ _ (Nat.min_le_right _ _), limbFitsZero_true _ _ (Nat.min_le_right _ _),
+    limbFitsZero_true _ _ (Nat.min_le_right _ _), limbFitsZero_true _ _ (Nat.min_le_right _ _),
+    UInt256.toNat_eq_limbs w, limb_split_lt (UInt64.toNat_lt w.l3),
+    limb_split_lt (UInt64.toNat_lt w.l2), limb_split_lt (UInt64.toNat_lt w.l1)]
+  simp only [Nat.sub_sub, Nat.reduceAdd, Nat.min_eq_left (by omega : k - 192 ≤ 64)]
+
+private def notWord (w : UInt256) : UInt256 :=
+  ⟨~~~w.l0, ~~~w.l1, ~~~w.l2, ~~~w.l3⟩
+
+private theorem toNat_notWord (w : UInt256) :
+    (notWord w).toNat = 2 ^ 256 - 1 - w.toNat := by
+  have h : notWord w = UInt256.notFast w := rfl
+  rw [h, ← UInt256.not_eq_notFast, UInt256.not, UInt256.toNat, UInt256.toBitVec_ofBitVec]
+  exact BitVec.toNat_not
+
+@[inline] def signedFitsBits (k : Nat) (w : UInt256) : Bool :=
+  uintFitsLimbs k w.l0 w.l1 w.l2 w.l3 ||
+  uintFitsLimbs k (~~~w.l0) (~~~w.l1) (~~~w.l2) (~~~w.l3)
+
+theorem signedFitsBits_true {k : Nat} (hk : k ≤ 255) (w : UInt256) :
+    signedFitsBits k w = true ↔
+      -((2 ^ k : Nat) : Int) ≤ w.toInt ∧ w.toInt < ((2 ^ k : Nat) : Int) := by
+  unfold signedFitsBits
+  have hu : uintFitsLimbs k w.l0 w.l1 w.l2 w.l3 = uintFitsBits k w := rfl
+  have hn : uintFitsLimbs k (~~~w.l0) (~~~w.l1) (~~~w.l2) (~~~w.l3)
+      = uintFitsBits k (notWord w) := rfl
+  rw [hu, hn, Bool.or_eq_true]
+  have hwlt : w.toNat < 2 ^ 256 := by simpa [UInt256.size] using w.toNat_lt
+  have hnot := toNat_notWord w
+  have hu' := uintFitsBits_true (by omega : k ≤ 256) w
+  have hn' := uintFitsBits_true (by omega : k ≤ 256) (notWord w)
+  rw [hu', hn', hnot]
+  unfold UInt256.toInt
+  have hpow : 2 ^ k ≤ 2 ^ 255 := Nat.pow_le_pow_right (by omega) hk
+  have hpowpos : 0 < 2 ^ k := Nat.two_pow_pos k
+  by_cases hpos : w.toNat < 2 ^ 255
+  · rw [ite_eq_left hpos]
+    constructor
+    · intro h
+      rcases h with h | h
+      · constructor <;> omega
+      · omega
+    · intro h
+      left
+      omega
+  · rw [ite_eq_right hpos]
+    have hge : 2 ^ 255 ≤ w.toNat := Nat.le_of_not_lt hpos
+    constructor
+    · intro h
+      rcases h with h | h
+      · omega
+      · constructor <;> omega
+    · intro h
+      right
+      omega
+
+
+/-- Does an unsigned ABI word fit the width of `m`?  Pure limb checks: the
+`UInt64` shift reads only the limbs above the width, never the bignum behind
+`toNat`. -/
+@[inline] def uintFits (m : Width) (w : UInt256) : Bool := uintFitsBits m.bits w
+
+theorem uintFits_true (m : Width) (w : UInt256) :
+    uintFits m w = true ↔ w.toNat < 2 ^ m.bits := by
+  unfold uintFits
+  apply uintFitsBits_true
+  unfold Width.bits
+  have h := m.idx.isLt
+  omega
+
+/-- Does the signed interpretation of `w` fit the signed width of `m`? -/
+@[inline] def signedFits (m : Width) (w : UInt256) : Bool :=
+  signedFitsBits (m.bits - 1) w
+
+theorem signedFits_true (m : Width) (w : UInt256) :
+    signedFits m w = true ↔
+      -((2 ^ (m.bits - 1) : Nat) : Int) ≤ w.toInt ∧
+        w.toInt < ((2 ^ (m.bits - 1) : Nat) : Int) := by
+  unfold signedFits
+  apply signedFitsBits_true
+  unfold Width.bits
+  have h := m.idx.isLt
+  omega
 
 end EvmAbi

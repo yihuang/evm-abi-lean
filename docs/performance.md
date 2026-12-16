@@ -195,8 +195,106 @@ the output built so far — `emitWord` unrolls it into straight-line `push`es
 instead. When a linear loop measures quadratic, read the generated C: a
 `lean_dec_ref` *after* an argument is passed means the callee borrows it.
 
+### Writing a word: advance the size once, then store
+
+The output buffer is already destination-passing style: it is allocated once
+at the exact size (`emptyLinear`), and every writer appends at `acc.size`.
+What was *not* cheap was the append itself. `ByteArray` has one-byte writes
+(`push`, `set`) and a bulk `copySlice`; there is no 8-byte store. A word was
+therefore written by `pushBELimb` (eight `push`es) or `writeBEAt` (32 `uset`s)
+on top of a `copySlice` of the zeros that advance the size — and each `push`
+re-reads the size, re-checks the capacity and writes the size back. Measured:
+`push` ≈ 1.2 ns a byte, `set` ≈ 0.3 ns (no size write, no capacity check).
+
+So: `growWord` advances the size once (one `copySlice` of a zero word) and
+`setBELimb` overwrites bytes with `set` — 24 zeros plus the low limb for a
+small word (`emitSmallWord`), four limbs for a wide one (`emitLargeWord`).
+`bool` and the fused static-element arms no longer write a word where a
+constant one exists: `true`/`false` are two 32-byte constants (`acc ++ buf`,
+one `copySlice`), and `address[]` is fused like the other static-element arms
+— its payload had shrunk to two `copySlice`s, so the per-element `Ty` match
+was the larger half.
+
+| row | before | after | |
+|---|---|---|---|
+| `encode bool[]` 2000 | 34.6 µs | **12.9 µs** | 2.7× |
+| `encode address[]` 500 | 9.0 µs | **6.5 µs** | 1.38× |
+| `encode bytes[]` 500 | 24.3 µs | **18.5 µs** | 1.31× |
+| `encode bytes[]` 2000 | 94.3 µs | **74.4 µs** | 1.27× |
+| `encode bytes-unaligned` 2000 | 101.2 µs | **81.0 µs** | 1.25× |
+| `encode string[]` 500 | 29.8 µs | **24.7 µs** | 1.20× |
+| `encode nest/50` | 9.4 µs | **8.6 µs** | 1.09× |
+
+`dynTailSize` and `emitPayload` also computed `(32 - n % 32) % 32`, two `Nat`
+modulos where one and a branch is the same number (a modulo is a runtime
+call); that is part of the `bytes[]`/`string[]` rows.
+
+`uint256[]` and `bytes32[]` are unchanged — the first already paid one
+`copySlice` plus 32 stores, the second is a single `copySlice`.
+
+One sharp edge, and the reason CI runs under `LEAN_ABORT_ON_NONLINEAR=1`: reading
+`acc.size` *after* `growWord acc` has consumed `acc` keeps a second reference
+to the buffer alive, so the `copySlice` copies the whole encoding so far. The
+offset has to come off the grown buffer; with the accumulator marked linear a
+shared read panics under `LEAN_ABORT_ON_NONLINEAR=1` instead of quietly
+costing a copy.
+
+### Fused element walks
+
+A static element is one word, so the generic element loop pays for a `GetBA`
+bind, a `Cursor.Result`, and two `Option`s per element to read 32 bytes.  One
+fused walk serves every static element type (`decodeStaticElems`, the reader
+as a `@[specialize]`d parameter) and one serves the dynamic ones
+(`decodeDynElems`); each is worth about 2× over the generic loop:
+
+| row | before | after | |
+|---|---|---|---|
+| `decode bool[]` 2000 | 142.6 µs | **69.7 µs** | 2.05× |
+| `decode bytes32[]` 2000 | 160.3 µs | **80.3 µs** | 2.00× |
+| `decode address[]` 500 | 45.5 µs | **24.0 µs** | 1.90× |
+| `decode bytes[]` 500 × 256 B | 62.1 µs | **39.8 µs** | 1.56× |
+| `decode bytes[]` 2000 × 100 B (unaligned) | 300.9 µs | **196 µs** | 1.54× |
+
+What is left on those rows is one `extract` per element — the payload *is*
+the value, so the copy is the work.
+
+A dynamic (`bytes`/`string`) element threads three cursors — head, tail and
+frontier — through the shared `elemAt` step: the offset word must equal the
+frontier, the payload is read at the tail cursor by the same packed helper
+`decodeBAValFast` uses (`decodeBytesBAVal` / `decodeStringBAVal`), and head
+advances by 32 while tail and frontier advance by what the payload consumed.
+The reader returns `GetBA.Result` directly, so its run lemma is a plain option
+equality with no arithmetic on `32 * (k + 1)` and no nested-match transport.
+
+The reader has to be `@[inline]` and must not be a partial application that
+builds an `Option` the walk then matches — a `readUintBA` that went through
+`wordAtBA` and `Option.map` cost 15% a word; the same shape without the extra
+`some` is level with the hand-written per-type walk it replaced.
+
+### An `int` is a word
+
+`decode int256[]` measured **857 ns a word** against `decode uint256[]`'s 32,
+with the same reader behind them. The `int` clause range-checked each value
+against `2 ^ (m.bits - 1)` — 255 bignum multiplies, on a bound identically
+true at width 256 — and built an `Int`, a bignum, from every word; encoding
+went back through `2 ^ 256 - m`.
+
+`ValBA (.int m)` is now the two's-complement `UInt256` itself: the range check
+is `signedFits`, a shift per limb, writing one is `emitWord` as for `uint`,
+and the `Int` exists only in the denotation (`ValBA.toList`). Merge base
+against this branch, same machine:
+
+| row | before | after | |
+|---|---|---|---|
+| `encode int256[]` 1000 | 418 µs | **14.9 µs** | 28× |
+| `encode int256[]` 1000, value `-1` | 573 µs | **14.9 µs** | 38× |
+| `decode int256[]` 1000 | 906 µs | **38.0 µs** | 24× |
+| `decode int256[]` 1000, value `-1` | 1212 µs | **38.8 µs** | 31× |
+
+A `2 ^ k` with a **runtime** `k` is a loop, not a constant: check the limbs.
+
 The decode mirror: the generic walk costs ~eight allocations per element,
-`decodeUintElems` reads a `uint256[]` word with a bounds check, a `UInt256`
+`decodeStaticElems` reads a `uint256[]` word with a bounds check, a `UInt256`
 and a cons, swapped in by `@[csimp]` at the `decodeBAVal` boundary (a
 `mutual` block's bodies are compiled before any attribute placed after
 them). `decode uint256[]` 2000: 173 → 66 µs/op, 1.3× ahead of go-ethereum.
@@ -252,6 +350,15 @@ reasoned about.
   (the `BitVec.ofNat` route), against 4 ns for `⟨0, 0, 0, UInt64.ofNat n⟩`.
   The old warning here said "no `ofNat` round trip per word"; it still
   bites, now with a number.
+* **`ByteArray.markLinear` on the accumulator** (Lean ≥ 4.35): no row moves
+  outside its spread on its own — the accumulator was already uniquely
+  referenced at every write, so `push`, `copySlice` and `append` were taking
+  the in-place path anyway.  It is kept because it makes the invariant
+  `Chunks.emit` relies on *checked*: every accumulator is born in
+  `emptyLinear`, and CI runs the bench and `lake test` with
+  `LEAN_ABORT_ON_NONLINEAR=1`, where a second reference panics instead of
+  quietly turning into the 10× copy of the direct-append chain above.  It
+  caught one while writing `emitSmallWord` (see above).
 
 Generating EVM bytecode rather than Lean remains the interesting direction.
 

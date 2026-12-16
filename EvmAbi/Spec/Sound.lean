@@ -76,7 +76,7 @@ theorem decode_uint_sound (m : Width) (v : Ty.Val (.uint m)) (buf rest : List UI
   | some x =>
       simp only [hdu] at h
       by_cases hx : x < 2 ^ m.bits
-      · rw [dif_pos hx] at h
+      · rw [dite_eq_left hx] at h
         obtain ⟨hxn, hk, hrest⟩ : x = n ∧ 32 = k ∧ buf.drop 32 = rest := by grind
         subst hxn
         refine ⟨?_, ?_⟩
@@ -84,7 +84,7 @@ theorem decode_uint_sound (m : Width) (v : Ty.Val (.uint m)) (buf rest : List UI
           rw [← hrest, ← buf_take_32_eq_encodeUint_of_decodeUint buf x hdu,
             List.take_append_drop 32 buf]
         · rw [← hk]; simp [encode, put]
-      · rw [dif_neg hx] at h; contradiction
+      · rw [dite_eq_right hx] at h; contradiction
 
 /-- `decode` at `int` reads a canonical `int` word. -/
 theorem decode_int_sound (m : Width) (v : Ty.Val (.int m)) (buf rest : List UInt8) (k : Nat)
@@ -97,7 +97,7 @@ theorem decode_int_sound (m : Width) (v : Ty.Val (.int m)) (buf rest : List UInt
   | some x =>
       simp only [hdi] at h
       by_cases hx : -((2 ^ (m.bits - 1) : Nat) : Int) ≤ x ∧ x < ((2 ^ (m.bits - 1) : Nat) : Int)
-      · rw [dif_pos hx] at h
+      · rw [dite_eq_left hx] at h
         obtain ⟨hxi, hk, hrest⟩ : x = i ∧ 32 = k ∧ buf.drop 32 = rest := by grind
         subst hxi
         have hword : ∃ w, decodeUint buf = some w ∧ encodeInt x = encodeUint w := by
@@ -112,7 +112,7 @@ theorem decode_int_sound (m : Width) (v : Ty.Val (.int m)) (buf rest : List UInt
         · rw [← hk]
           simp only [encode, put, toList_putInt]
           simp [encodeInt]
-      · rw [dif_neg hx] at h; contradiction
+      · rw [dite_eq_right hx] at h; contradiction
 
 /-- `decode` at `bool` reads a canonical `bool` word. -/
 theorem decode_bool_sound (v : Ty.Val .bool) (buf rest : List UInt8) (k : Nat)
@@ -144,7 +144,7 @@ theorem decode_address_sound (v : Ty.Val .address) (buf rest : List UInt8) (k : 
   | some x =>
       simp only [hda] at h
       by_cases hx : x.length = 20
-      · rw [dif_pos hx] at h
+      · rw [dite_eq_left hx] at h
         obtain ⟨hxs, hk, hrest⟩ : x = bs ∧ 32 = k ∧ buf.drop 32 = rest := by grind
         subst hxs
         obtain ⟨n, hdu, hn, hx'⟩ := decodeAddress_spec hda
@@ -159,7 +159,7 @@ theorem decode_address_sound (v : Ty.Val .address) (buf rest : List UInt8) (k : 
         · rw [← hk]
           simp only [encode, put, toList_putAddress, encodeAddress]
           rw [hdecode]; simp [encodeUint, length_bytesOfWord]
-      · rw [dif_neg hx] at h; contradiction
+      · rw [dite_eq_right hx] at h; contradiction
 
 /-- `decode` at `bytesN` reads a canonical `bytesN` word. -/
 theorem decode_bytesN_sound (m : Width) (v : Ty.Val (.bytesN m))
@@ -174,7 +174,7 @@ theorem decode_bytesN_sound (m : Width) (v : Ty.Val (.bytesN m))
   | some xs =>
       simp only [hdb] at h
       by_cases hx : xs.length = m.bytes
-      · rw [dif_pos hx] at h
+      · rw [dite_eq_left hx] at h
         obtain ⟨hxs, hk, hrest⟩ : xs = bs ∧ 32 = k ∧ buf.drop 32 = rest := by grind
         subst hxs
         have htake := buf_take_32_eq_encodeBytesN_of_decodeBytesN hdb
@@ -184,7 +184,7 @@ theorem decode_bytesN_sound (m : Width) (v : Ty.Val (.bytesN m))
         · rw [← hk]
           simp only [encode, put, toList_putBytesN]
           exact (length_encodeBytesN (by rw [hbs]; exact hle)).symm
-      · rw [dif_neg hx] at h; contradiction
+      · rw [dite_eq_right hx] at h; contradiction
 
 /-- `decode` at `bytes` reads a canonical `bytes` payload. -/
 theorem decode_bytes_sound (v : Ty.Val .bytes) (buf rest : List UInt8) (k : Nat)
@@ -355,7 +355,7 @@ theorem decodeElem_sound_dynamic (t : Ty) (v : t.Val)
   | some o =>
       simp only [hn] at h
       by_cases ho : o = E
-      · rw [if_pos ho] at h
+      · rw [ite_eq_left ho] at h
         cases ht : decode t tails with
         | none => simp only [ht] at h; contradiction
         | some p =>
@@ -375,7 +375,7 @@ theorem decodeElem_sound_dynamic (t : Ty) (v : t.Val)
             have hE'' : E' = E + (partOf t v).tailSize := by
               rw [← hE', tailSize_partOf_dynamic t v hs, hsnd.2]
             exact ⟨hhead, htail, hE''⟩
-      · rw [if_neg ho] at h; contradiction
+      · rw [ite_eq_right ho] at h; contradiction
 termination_by 8 * sizeOf t + 1
 
 /-- **Soundness, element lists**: a run of canonical elements that reads
@@ -523,7 +523,7 @@ theorem decode_sound (t : Ty) (v : t.Val) (buf rest : List UInt8) (c : Nat)
       · next k hk =>
           -- a decoded array has a length word below `2 ^ 64`, or `decode` rejected it
           have hkb : k < 2 ^ 64 := by by_cases hc : k < 2 ^ 64 <;> grind
-          rw [dif_pos hkb] at h
+          rw [dite_eq_left hkb] at h
           cases he : (decodeElems t k).run (buf.drop 32) (buf.drop (32 + k * t.headSize))
             (k * t.headSize) with
           | none => simp only [he] at h; contradiction

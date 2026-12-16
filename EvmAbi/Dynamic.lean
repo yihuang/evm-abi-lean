@@ -37,7 +37,7 @@ def encodeString (s : String) : List UInt8 := encodeBytes s.toUTF8.data.toList
 /-- UTF-8 decode/encode roundtrip — provable thanks to the byte-array-based
 `String` representation (structure eta plus proof irrelevance). -/
 theorem fromUTF8?_toUTF8 (s : String) : String.fromUTF8? s.toUTF8 = some s := by
-  rw [String.fromUTF8?, String.toUTF8_eq_toByteArray, dif_pos s.isValidUTF8]
+  rw [String.fromUTF8?, String.toUTF8_eq_toByteArray, dite_eq_left s.isValidUTF8]
   rfl
 
 /-- `fromUTF8?` inverse direction: a successfully decoded string re-encodes

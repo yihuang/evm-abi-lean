@@ -257,14 +257,14 @@ end Acc
 theorem denotes_uint (m : Width) : Denotes (.uint m) (fun v => putWord v.val) := by
   rintro ⟨w, h⟩; rw [putBA.eq_1]
 
-theorem denotes_int (m : Width) : Denotes (.int m) (fun v => putInt v.val) := by
-  rintro ⟨i, h⟩; rw [putBA.eq_2]
+theorem denotes_int (m : Width) : Denotes (.int m) (fun v => putWord v.val) := by
+  rintro ⟨w, h⟩; rw [putBA.eq_2]
 
 theorem denotes_bool : Denotes .bool (fun v => putBool v) := by
   intro v; rw [putBA.eq_3]
 
 theorem denotes_address : Denotes .address (fun v => putAddressBA v.val) := by
-  rintro ⟨bs, h⟩; rw [putBA.eq_4]
+  rintro ⟨bs, h⟩; rw [putBA.eq_4, toList_putAddressBA bs h]
 
 theorem denotes_bytesN (m : Width) : Denotes (.bytesN m) (fun v => putBytesNBA v.val) := by
   rintro ⟨bs, h⟩; rw [putBA.eq_5]

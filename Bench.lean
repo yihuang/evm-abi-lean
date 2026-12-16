@@ -4,36 +4,43 @@ import EvmAbi.Compile.Meta
 /-!
 # Bench
 
-A benchmark for the executable codec — `Spec.encodeByteArray` and
-`decodeStrictBA` — against the `List UInt8` specification each is proved
-equal to.  Build and run with
+The one benchmark.  It has two halves over one harness.
 
-```bash
-lake build bench && ./.lake/build/bin/bench
+**Regression rows** — one keyed row per code path the encoder/decoder
+dispatches to, printed as
+
+```
+BENCH <key> <ns/op> <bytes>
 ```
 
-Two shapes are measured, because they fail differently:
+That is what CI compares: `scripts/cg_counts.py` counts instructions per row
+under callgrind (deterministic), `scripts/bench_ab.py` ranks wall-clock runs
+against the merge base, and the `Linear writes` step runs `--once` under
+`LEAN_ABORT_ON_NONLINEAR=1`.  The row set comes from the `match` in
+`Codec/Stream.lean`, not from what is interesting to look at: an arm with no
+row is an arm whose regression is invisible.  Nanoseconds, not microseconds —
+rounded to microseconds a row at 11 µs/op moves in steps of 9%.  Reps come
+from a time budget, so every row carries the same noise.
 
-* **flat `bytes[]`** — both encoders are linear here, so this measures the
-  constant factor: the specification builds the whole buffer as a
-  `List UInt8` (a cons cell and a boxed byte per byte) and converts at the
-  end, while the builder writes into a pre-sized `ByteArray`.
+**Exploratory sections** — the cross-implementation comparisons (`Spec`'s
+list codec against the builder and against packed `ValBA` payloads, the
+compiled codecs against the generic ones) and the word-codec probes that say
+where a word's time goes.  They print prose labelled per implementation, which
+cannot be joined on, so they are not the CI instrument; `docs/performance.md`
+quotes them.
 
-* **nested tuples** `(bytes, (bytes, (…)))` — this measures the asymptotics.
-  `Spec.encode` concatenates with `++` at every level, so a `d`-deep value has
-  its bytes re-copied `d` times (`O(n · d)`); the builder makes
-  concatenation an `O(1)` constructor, so it stays linear.
+```
+bench                     # regression rows, then the exploratory sections
+bench --once              # one rep per regression row, no probe (callgrind)
+bench <key> [...]         # only those regression rows
+bench --explore           # only the exploratory sections
+```
 
-* **ValBA vs Val** — the runtime value family (`ValBA`) against the list
-  payloads of `Ty.Val`, on flat `bytes[]`: aligned 256-byte elements (the
-  zero padding is empty) and unaligned 100-byte elements (padding 28 per
-  element).  Both decoders check that padding by index — `allZerosBA`, no
-  list — so what the unaligned row still measures is the payload: a packed
-  `ByteArray` window against a cons list.
-
-Run this interpreted (`lake env lean --run Bench.lean`) and the numbers
-invert: `ByteArray.emptyWithCapacity` and `ByteArray.push` are `@[extern]`,
-so the builder only pays off in compiled code.
+One caveat that applies to every row here: Lean floats closed subterms to
+cached top-level constants, so an `act` applied to top-level data is
+evaluated once and the loop then times a field read.  `act` takes the
+iteration index and must be *reachable from the work*; every row closes over
+a function parameter (not closed) or threads the index.
 -/
 
 open EvmAbi
@@ -41,18 +48,208 @@ open EvmAbi.Ty
 open EvmAbi.Codec
 open EvmAbi.Codec.ByteArray
 
-def flatTy : Ty := .array .bytes
+/-! ## harness -/
 
-/-- A `bytes` value of `payload` bytes, packed (`ValBA` family). -/
-def mkBytesBAOf (payload : Nat) (p : payload < 2 ^ 64) : {bs : ByteArray // bs.size < 2 ^ 64} :=
-  ⟨(List.replicate payload 7).toByteArray, by
+/-- Nanoseconds and bytes per operation over `n` reps.
+
+`act` takes the iteration index and must be *reachable from the work*: Lean
+floats closed subterms to cached top-level constants, so an `act` applied to
+top-level data is evaluated once and the loop then times a field read.  Every
+row below closes over a function parameter, which is not closed and so is
+safe. -/
+def timed (n : Nat) (act : Nat → Nat) : IO (Nat × Nat) := do
+  let t0 ← IO.monoNanosNow
+  let mut checksum := 0
+  for i in [0:n] do
+    checksum := checksum + act i
+  let t1 ← IO.monoNanosNow
+  return ((t1 - t0) / n, checksum / n)
+
+/-- How long each row runs once it is past the probe. -/
+def budgetNs : Nat := 50000000
+
+/-- Ceiling on the rep count, so a row that probes at 0 ns does not spin. -/
+def maxReps : Nat := 4000000
+
+structure Opts where
+  /-- One rep, no probe: the shape a deterministic profiler wants. -/
+  once : Bool := false
+  /-- Run only the exploratory sections. -/
+  explore : Bool := false
+  /-- Run only these keys; empty runs all of them. -/
+  keys : List String := []
+  deriving Inhabited
+
+def parseArgs (args : List String) : Opts :=
+  args.foldl (init := {}) fun o a =>
+    if a == "--once" then { o with once := true }
+    else if a == "--explore" then { o with explore := true }
+    else { o with keys := o.keys ++ [a] }
+
+def Opts.wants (o : Opts) (key : String) : Bool :=
+  o.keys.isEmpty || o.keys.contains key
+
+/-- Time one row and print it.  The caller has already checked `wants`, so
+that the values a skipped row would need are never built. -/
+def Opts.emit (o : Opts) (key : String) (act : Nat → Nat) : IO Unit := do
+  let n ← if o.once then pure 1 else do
+    -- one untimed rep pays the first-touch page faults, then a short probe
+    -- sizes the real run
+    let _ ← timed 1 act
+    let (probe, _) ← timed 8 act
+    pure (min maxReps (max 8 (budgetNs / max probe 1)))
+  let (ns, sz) ← timed n act
+  IO.println s!"BENCH {key} {ns} {sz}"
+
+/-! ## values
+
+Each builder is a function, never a top-level constant: Lean initialises
+closed constants at module load, so a constant would be built even by a run
+that asks for a different row. -/
+
+/-- A `bytes` payload of `n` bytes. -/
+def bytesBA (n : Nat) (h : n < 2 ^ 64) : ValBA .bytes :=
+  ⟨(List.replicate n 7).toByteArray, by
     simp [Binary.ByteArray.size_eq_toList_length, List.length_replicate]
-    exact p⟩
+    exact h⟩
+
+/-- The same payload as the specification's list family, for building decode
+inputs.  Never timed. -/
+def bytesVal (n : Nat) (h : n < 2 ^ 64) : Ty.Val .bytes :=
+  ⟨List.replicate n 7, by simpa using h⟩
+
+/-- A full-width word: token amounts, hashes and addresses all sit above
+`2 ^ 63`, so this is the case the limb encoder exists for. -/
+def wideWord : ValBA (.uint 32) :=
+  ⟨0x123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0, by decide⟩
+
+/-- A small `uint256`: the top three limbs are zero, which is what most
+`uint` values in practice look like. -/
+def smallWord : ValBA (.uint 32) := ⟨12345, by decide⟩
+
+/-! The `int` values are built from `Int`s through `ValBA.ofList`, which every
+`ValBA` representation has: the merge base must build this file too. -/
+
+def wideInt : ValBA (.int 32) :=
+  ValBA.ofList (.int 32)
+    ⟨0x123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0, by decide⟩
+
+/-- A small negative `int256`: `-1` and friends are common ABI arguments, and
+the word is all ones. -/
+def negSmallInt : ValBA (.int 32) := ValBA.ofList (.int 32) ⟨-1, by decide⟩
+
+/-- A real 160-bit address.  `0xdead` would leave `Nat` unboxed and hide the
+cost this row exists to watch. -/
+def wideAddress : ValBA .address :=
+  ⟨(List.replicate 20 0xab).toByteArray, by
+    simp [Binary.ByteArray.size_eq_toList_length]⟩
+
+/-- The payload bound is stated against `Width.bytes`, which `simp` does not
+unfold on its own. -/
+def word32 : ValBA (.bytesN 32) :=
+  ⟨(List.replicate 32 7).toByteArray, by
+    simp [Binary.ByteArray.size_eq_toList_length]; decide⟩
+
+def text : ValBA .string := ⟨"".pushn 'a' 256, by native_decide⟩
+
+/-- `n` copies of `v`, as the array value of `t[]`. -/
+def arrayOf {t : Ty} (v : ValBA t) (n : Nat) (h : n < 2 ^ 64) : ValBA (.array t) :=
+  ⟨List.replicate n v, by simpa using h⟩
+
+/-- `n` copies of `v`, as the fixed-array value of `t[n]`. -/
+def fixedOf {t : Ty} (v : ValBA t) (n : Nat) (hn : 0 < n) :
+    ValBA (.fixedArray t n hn) :=
+  ⟨List.replicate n v, by simp⟩
+
+/-- A full-width `uint128`: above `2 ^ 64`, so `toNat` has to cross the bignum
+boundary, while the top two limbs are zero. -/
+def val128 : ValBA (.uint 16) :=
+  ⟨⟨0, 0, 0x123456789abcdef0, 0x123456789abcdef0⟩, by decide⟩
+
+/-- A positive `int128` above `2 ^ 64`. -/
+def posInt128 : ValBA (.int 16) :=
+  ValBA.ofList (.int 16) ⟨0x123456789abcdef0123456789abcdef0, by decide⟩
+
+/-- A negative `int128` below `-2 ^ 64`. -/
+def negInt128 : ValBA (.int 16) :=
+  ValBA.ofList (.int 16) ⟨-0x123456789abcdef0123456789abcdef0, by decide⟩
+
+/-- `nest k = (bytes, (bytes, …))`, `k` tuples deep — the dynamic general
+path, where go-ethereum's re-append is `O(n · d)` and the size tree is not. -/
+def nest : Nat → Ty
+  | 0 => .tuple .bytes []
+  | k + 1 => .tuple .bytes [nest k]
+
+def nestVal : (k : Nat) → ValBA (nest k)
+  | 0 => (bytesBA 256 (by decide), ())
+  | k + 1 => (bytesBA 256 (by decide), nestVal k, ())
+
+/-- A statically sized tuple: the one arm of `encodeFast` that is neither an
+array nor `emitAnyRun`, reached through `t.isStatic`. -/
+def staticTy : Ty := .tuple (.uint 32) [.bool, .bytesN 32, .address]
+
+def staticVal : ValBA staticTy := (wideWord, true, word32, wideAddress, ())
+
+/-! ## rows
+
+Values arrive as thunks: a row that is not selected never builds its own, so
+a per-row instruction count is not diluted by the others' setup.  `mk ()` is
+bound once, outside the timing loop, and the closure then captures a local —
+never a closed term, which Lean would float to a cached constant and leave
+the loop timing a field read. -/
+
+def encodeRow (o : Opts) (key : String) (t : Ty) (mk : Unit → ValBA t) : IO Unit := do
+  if o.wants key then
+    let v := mk ()
+    o.emit key (fun _ => (encode t v).size)
+
+/-- A decode row for any decoder: `decodeStrict t`, or a compiled one. -/
+def decodeRowWith {α : Type} (o : Opts) (key : String) (dec : ByteArray → Option α)
+    (mk : Unit → ByteArray) : IO Unit := do
+  if o.wants key then
+    let ba := mk ()
+    o.emit key (fun _ => if (dec ba).isSome then ba.size else 0)
+
+def decodeRow (o : Opts) (key : String) (t : Ty) (mk : Unit → ByteArray) : IO Unit :=
+  decodeRowWith o key (decodeStrict t) mk
+
+/-- A `bytes[]` encode row.  256 pads by nothing, 100 by 28 per element. -/
+def bytesArrayEncode (o : Opts) (key : String) (payload : Nat) (hp : payload < 2 ^ 64)
+    (n : Nat) (h : n < 2 ^ 64) : IO Unit :=
+  encodeRow o key (.array .bytes) fun _ => arrayOf (bytesBA payload hp) n h
+
+/-- The matching decode row.  The buffer comes from the specification, not
+from `encode`: sharing the subexpression would leave the encode row timing a
+field read. -/
+def bytesArrayDecode (o : Opts) (key : String) (payload : Nat) (hp : payload < 2 ^ 64)
+    (n : Nat) (h : n < 2 ^ 64) : IO Unit :=
+  decodeRow o key (.array .bytes) fun _ =>
+    Spec.encodeByteArray (.array .bytes) ⟨List.replicate n (bytesVal payload hp), by simpa using h⟩
+
+/-- An array's encode and decode rows.  `t` is explicit because `ValBA`
+reduces at several of these (`ValBA .bool` *is* `Bool`), so an implicit would
+have nothing to unify against. -/
+def staticArrayRows (o : Opts) (encKey decKey : String) (t : Ty) (v : ValBA t)
+    (n : Nat) (h : n < 2 ^ 64) : IO Unit := do
+  encodeRow o encKey (.array t) fun _ => arrayOf v n h
+  decodeRow o decKey (.array t) fun _ => encode (.array t) (arrayOf v n h)
+
+/-- The `fixedArray` sibling of `staticArrayRows`: `t[n]`, no length word. -/
+def fixedArrayRows (o : Opts) (encKey decKey : String) (t : Ty) (v : ValBA t)
+    (n : Nat) (hn : 0 < n) : IO Unit := do
+  encodeRow o encKey (.fixedArray t n hn) fun _ => fixedOf v n hn
+  decodeRow o decKey (.fixedArray t n hn) fun _ =>
+    encode (.fixedArray t n hn) (fixedOf v n hn)
+
+
+/-! ## exploratory values and sections -/
+
+def flatTy : Ty := .array .bytes
 
 /-- A flat `bytes[]` of `payload`-byte packed payloads. -/
 def flatValBAOf (payload : Nat) (p : payload < 2 ^ 64)
     (n : Nat) (h : n < 2 ^ 64) : {vs : List (ValBA .bytes) // vs.length < 2 ^ 64} :=
-  ⟨List.replicate n (mkBytesBAOf payload p), by simpa using h⟩
+  ⟨List.replicate n (bytesBA payload p), by simpa using h⟩
 
 /-- A `bytes` value of `payload` bytes. -/
 def mkBytesOf (payload : Nat) (p : payload < 2 ^ 64) : Ty.Val .bytes :=
@@ -62,6 +259,11 @@ def mkBytesOf (payload : Nat) (p : payload < 2 ^ 64) : Ty.Val .bytes :=
 def flatValOf (payload : Nat) (p : payload < 2 ^ 64)
     (n : Nat) (h : n < 2 ^ 64) : flatTy.Val :=
   ⟨List.replicate n (mkBytesOf payload p), by simpa using h⟩
+
+/-- A 16-byte `bytesN` payload: the sub-word padding check is non-trivial. -/
+def word16 : ValBA (.bytesN 16) :=
+  ⟨(List.replicate 16 7).toByteArray, by
+    simp [Binary.ByteArray.size_eq_toList_length]; decide⟩
 
 /-- A `bytes` value of `n` bytes. -/
 def mkBytes (n : Nat) (h : n < 2 ^ 64) : Ty.Val .bytes :=
@@ -77,32 +279,13 @@ def wideVal (n : Nat) (h : n < 2 ^ 64) : wideTy.Val :=
     by decide⟩, by simpa using h⟩
 
 /-- `nest k = (bytes, (bytes, … ))`, `k` tuples deep. -/
-def nest : Nat → Ty
-  | 0 => .tuple .bytes []
-  | k + 1 => .tuple .bytes [nest k]
-
-def nestVal : (k : Nat) → (nest k).Val
+def nestValList : (k : Nat) → (nest k).Val
   | 0 => (mkBytes 256 (by decide), ())
-  | k + 1 => (mkBytes 256 (by decide), nestVal k, ())
+  | k + 1 => (mkBytes 256 (by decide), nestValList k, ())
 
+/-- Reps for the exploratory sections (`--explore`); the regression rows size
+their reps from a time budget instead. -/
 def reps : Nat := 20
-
-/-- Run `act` `n` times; report nanoseconds and bytes per operation.
-
-`act` takes the iteration index, and it has to be *reachable from the work*.
-Lean floats closed subterms to cached top-level constants, so an `act` that
-applies a function to top-level data is evaluated once and the loop then times
-a field read — an early draft of the word-codec section below reported 32000
-`ByteArray.push`es in "3 ns" this way.  A row that closes over a function
-parameter (`benchTy`'s `t` and `v`, say) is safe because the closure is not
-closed; a row written against top-level definitions must thread the index. -/
-def timed (n : Nat) (act : Nat → Nat) : IO (Nat × Nat) := do
-  let t0 ← IO.monoNanosNow
-  let mut checksum := 0
-  for i in [0:n] do
-    checksum := checksum + act i
-  let t1 ← IO.monoNanosNow
-  return ((t1 - t0) / n, checksum / n)
 
 def timeIt (label : String) (act : Nat → Nat) : IO Unit := do
   let (ns, sz) ← timed reps act
@@ -174,14 +357,11 @@ abi_codec pairArray "(uint256,bool)[]"
 abi_codec flags "(bool,bool,bool,bool,bool,bool,bool,bool)"
 abi_codec flagArray "bool[]"
 
-def wideWord : ValBA (.uint 32) :=
-  ⟨0x123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0, by decide⟩
-
 def callVal : ValBA callArgs.ty :=
   (⟨((List.replicate 18 (0 : UInt8) ++ [0xde, 0xad] : List UInt8)).toByteArray, by decide⟩, wideWord, ())
 
 def callDynVal : ValBA callArgsDyn.ty :=
-  (⟨((List.replicate 18 (0 : UInt8) ++ [0xde, 0xad] : List UInt8)).toByteArray, by decide⟩, wideWord, mkBytesBAOf 100 (by decide), ())
+  (⟨((List.replicate 18 (0 : UInt8) ++ [0xde, 0xad] : List UInt8)).toByteArray, by decide⟩, wideWord, bytesBA 100 (by decide), ())
 
 def flagsVal : ValBA flags.ty := (true, false, true, false, true, false, true, false, ())
 
@@ -192,7 +372,7 @@ def wordArrayVal (n : Nat) (h : n < 2 ^ 64) : ValBA wordArray.ty :=
   ⟨List.replicate n wideWord, by simpa using h⟩
 
 def bytesArrayVal (n : Nat) (h : n < 2 ^ 64) : ValBA bytesArray.ty :=
-  ⟨List.replicate n (mkBytesBAOf 256 (by decide)), by simpa using h⟩
+  ⟨List.replicate n (bytesBA 256 (by decide)), by simpa using h⟩
 
 def pairArrayVal (n : Nat) (h : n < 2 ^ 64) : ValBA pairArray.ty :=
   ⟨List.replicate n (wideWord, true, ()), by simpa using h⟩
@@ -393,18 +573,99 @@ def benchWordCodec : IO Unit := do
   timeWord "32x ByteArray.push      " 200 pushFloor
   timeWord "1x 32-byte copySlice    " 200 (padByCopy 32)
 
-def main : IO Unit := do
+
+/-! ## running -/
+
+/-- The regression rows: one keyed `BENCH` line each. -/
+def regressionRows (o : Opts) : IO Unit := do
+  -- `.array .bytes` — the dynamic-element arm, with and without padding
+  bytesArrayEncode o "encode/bytes-array/500"       256 (by decide) 500  (by decide)
+  bytesArrayEncode o "encode/bytes-array/2000"      256 (by decide) 2000 (by decide)
+  bytesArrayEncode o "encode/bytes-unaligned/2000"  100 (by decide) 2000 (by decide)
+  bytesArrayDecode o "decode/bytes-array/500"       256 (by decide) 500  (by decide)
+  bytesArrayDecode o "decode/bytes-unaligned/2000"  100 (by decide) 2000 (by decide)
+
+  -- `.array .string` — the second dynamic-element arm
+  encodeRow o "encode/string-array/500" (.array .string) fun _ =>
+    arrayOf text 500 (by decide)
+  decodeRow o "decode/string-array/500" (.array .string) fun _ =>
+    encode (.array .string) (arrayOf text 500 (by decide))
+
+  -- the fused static-element arms, and the two signed-value paths
+  staticArrayRows o "encode/uint256-array/1000" "decode/uint256-array/1000"
+    (.uint 32) wideWord 1000 (by decide)
+  staticArrayRows o "encode/uint256-small-array/1000" "decode/uint256-small-array/1000"
+    (.uint 32) smallWord 1000 (by decide)
+  staticArrayRows o "encode/int256-array/1000" "decode/int256-array/1000"
+    (.int 32) wideInt 1000 (by decide)
+  staticArrayRows o "encode/int256-neg-array/1000" "decode/int256-neg-array/1000"
+    (.int 32) negSmallInt 1000 (by decide)
+  staticArrayRows o "encode/bool-array/2000" "decode/bool-array/2000"
+    .bool true 2000 (by decide)
+  staticArrayRows o "encode/bytes32-array/2000" "decode/bytes32-array/2000"
+    (.bytesN 32) word32 2000 (by decide)
+  staticArrayRows o "encode/bytes16-array/2000" "decode/bytes16-array/2000"
+    (.bytesN 16) word16 2000 (by decide)
+
+  -- narrow integer widths: the fit check and sign range are width-dependent
+  staticArrayRows o "encode/uint128-array/1000" "decode/uint128-array/1000"
+    (.uint 16) val128 1000 (by decide)
+  staticArrayRows o "encode/int128-array/1000" "decode/int128-array/1000"
+    (.int 16) posInt128 1000 (by decide)
+  staticArrayRows o "encode/int128-neg-array/1000" "decode/int128-neg-array/1000"
+    (.int 16) negInt128 1000 (by decide)
+
+  -- fixed-size arrays: no length word, and a separate fast-path arm
+  fixedArrayRows o "encode/fixed-uint256/1000" "decode/fixed-uint256/1000"
+    (.uint 32) wideWord 1000 (by decide)
+  fixedArrayRows o "encode/fixed-int256/1000" "decode/fixed-int256/1000"
+    (.int 32) wideInt 1000 (by decide)
+  fixedArrayRows o "encode/fixed-bool/2000" "decode/fixed-bool/2000"
+    .bool true 2000 (by decide)
+  fixedArrayRows o "encode/fixed-bytes32/2000" "decode/fixed-bytes32/2000"
+    (.bytesN 32) word32 2000 (by decide)
+  fixedArrayRows o "encode/fixed-address/500" "decode/fixed-address/500"
+    .address wideAddress 500 (by decide)
+  fixedArrayRows o "encode/fixed-bytes/500" "decode/fixed-bytes/500"
+    .bytes (bytesBA 256 (by decide)) 500 (by decide)
+  fixedArrayRows o "encode/fixed-string/500" "decode/fixed-string/500"
+    .string text 500 (by decide)
+
+  -- `address[]` was unfused while its payload cost two orders of magnitude
+  -- more than the match one would remove; the payload is two `copySlice`s
+  -- now, and this row says the match was the larger half (17.4 -> 12.8 ns an
+  -- element).
+  staticArrayRows o "encode/address-array/500" "decode/address-array/500"
+    .address wideAddress 500 (by decide)
+
+  -- compiled decoders: their element loop is specialised at the `abi_codec` site
+  decodeRowWith o "decode/compiled-uint256-array/2000" wordArray.decodeStrict
+    fun _ => wordArray.encode (wordArrayVal 2000 (by decide))
+  decodeRowWith o "decode/compiled-bool-array/2000" flagArray.decodeStrict
+    fun _ => flagArray.encode (flagArrayVal 2000 (by decide))
+
+  -- the general paths: static through `emitVal`, dynamic through `emitAnyRun`
+  encodeRow o "encode/static-tuple" staticTy fun _ => staticVal
+  decodeRow o "decode/static-tuple" staticTy fun _ => encode staticTy staticVal
+  encodeRow o "encode/nest/50"  (nest 50)  fun _ => nestVal 50
+  encodeRow o "encode/nest/200" (nest 200) fun _ => nestVal 200
+  decodeRow o "decode/nest/50"  (nest 50)  fun _ => encode (nest 50) (nestVal 50)
+  decodeRow o "decode/nest/200" (nest 200) fun _ => encode (nest 200) (nestVal 200)
+
+
+/-- The exploratory sections, as prose. -/
+def explore : IO Unit := do
   IO.println "== flat bytes[], 256-byte elements (constant factor) =="
   benchTy "-- 500 elements"  flatTy (flatValOf 256 (by decide) 500 (by decide))
   benchTy "-- 2000 elements" flatTy (flatValOf 256 (by decide) 2000 (by decide))
   IO.println "== uint256[], full-width values (bignum word encoding) =="
   benchTy "-- 1000 words" wideTy (wideVal 1000 (by decide))
   IO.println "== nested tuples (bytes, (bytes, ...)) (asymptotics) =="
-  benchTy "-- depth 50"  (nest 50)  (nestVal 50)
-  benchTy "-- depth 200" (nest 200) (nestVal 200)
+  benchTy "-- depth 50"  (nest 50)  (nestValList 50)
+  benchTy "-- depth 200" (nest 200) (nestValList 200)
   -- the two encoders must agree byte for byte — this is `encodeByteArray_eq`
   let v := flatValOf 256 (by decide) 50 (by decide)
-  let w := nestVal 20
+  let w := nestValList 20
   IO.println "== decode: list cursors vs offset cursors =="
   -- `Spec.decodeStrict` converts the buffer to a list and slices it; `decodeStrictBA`
   -- walks the same buffer by offset.  Same theorem, same answer.
@@ -448,3 +709,11 @@ def main : IO Unit := do
   IO.println "== bytesN: fixed-word payloads (list round-trip vs one extract) =="
   benchBytesN 2000 (by decide)
   benchWordCodec
+
+
+def main (args : List String) : IO Unit := do
+  let o := parseArgs args
+  if !o.explore || !o.keys.isEmpty then
+    regressionRows o
+  if o.explore || (o.keys.isEmpty && !o.once) then
+    explore

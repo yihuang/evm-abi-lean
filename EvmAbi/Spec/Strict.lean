@@ -72,11 +72,11 @@ theorem encode_of_decodeStrict (t : Ty) (buf : List UInt8) (v : t.Val)
       obtain ⟨v', c, rest⟩ := p
       simp only [hg] at h
       by_cases hrest : rest = []
-      · rw [if_pos hrest] at h
+      · rw [ite_eq_left hrest] at h
         have hv' : v' = v := Option.some.inj h
         subst hv'
         grind [decode_sound t v' buf rest c hg]
-      · rw [if_neg hrest] at h; contradiction
+      · rw [ite_eq_right hrest] at h; contradiction
 
 /-- **Image characterization** (capstone): under the buffer bound, the
 canonical buffers of a valid type are exactly the encodings of its values —

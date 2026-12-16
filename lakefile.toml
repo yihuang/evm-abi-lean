@@ -13,8 +13,9 @@ globs = ["EvmAbi", "EvmAbi.+"]
 [[lean_lib]]
 name = "Tests"
 
-# Not in `defaultTargets`: the encoder benchmark is built on demand with
-# `lake build bench`, so CI does not pay for it.
+# Not in `defaultTargets`: the benchmark is built on demand with
+# `lake build bench`, so the ordinary CI build does not pay for it; the perf
+# workflow builds it.
 [[lean_exe]]
 name = "bench"
 root = "Bench"
@@ -23,9 +24,3 @@ root = "Bench"
 name = "binary"
 git = "https://github.com/yihuang/lean-binary.git"
 rev = "main"
-
-# The keyed regression rows, one per `encodeFast` arm.  CI diffs these per
-# row against the merge base; `bench` is the exploratory file and prints prose.
-[[lean_exe]]
-name = "bench-regress"
-root = "BenchRegress"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A/B two checkouts of this repo on the keyed regression bench.
+"""A/B two checkouts of this repo on the benchmark (`Bench.lean`).
 
 Both binaries are built up front and then run alternately, so drift lands on
 both columns equally.  What decides whether a row moved is a rank test, not a
@@ -22,7 +22,7 @@ lean-binary.  (Pinning the harness's lakefile at a branch and running
 builds free to pick up different dependency revisions minutes apart.)
 
 Usage:
-    ./bench_ab.py --build DIR OUT          # build bench-regress from a checkout
+    ./bench_ab.py --build DIR OUT          # build bench from a checkout
     ./bench_ab.py BASE_BIN HEAD_BIN [--runs N] [--key K ...]
 """
 
@@ -51,11 +51,11 @@ def sh(cmd: list, cwd: Path) -> None:
         sys.exit(f"{' '.join(cmd)} failed in {cwd} ({p.returncode})")
 
 
-TARGET = '\n[[lean_exe]]\nname = "bench-regress"\nroot = "BenchRegress"\n'
+TARGET = '\n[[lean_exe]]\nname = "bench"\nroot = "Bench"\n'
 
 
 def build(src: str, out: Path, bench_from: str | None = None) -> None:
-    """Build `bench-regress` in a checkout and copy the binary out.
+    """Build `bench` in a checkout and copy the binary out.
 
     `bench_from` overlays that checkout's bench source onto this one, adding
     the Lake target if it is missing.  The instrument has to be the same on
@@ -68,14 +68,13 @@ def build(src: str, out: Path, bench_from: str | None = None) -> None:
     if not (d / "lakefile.toml").is_file():
         sys.exit(f"{d} is not a checkout of this repo (no lakefile.toml)")
     if bench_from:
-        shutil.copy(Path(bench_from).resolve() / "BenchRegress.lean",
-                    d / "BenchRegress.lean")
+        shutil.copy(Path(bench_from).resolve() / "Bench.lean", d / "Bench.lean")
         lakefile = d / "lakefile.toml"
         text = lakefile.read_text()
-        if 'name = "bench-regress"' not in text:
+        if 'name = "bench"' not in text:
             lakefile.write_text(text.rstrip() + "\n" + TARGET)
-    sh(["lake", "build", "bench-regress"], d)
-    shutil.copy(d / ".lake/build/bin/bench-regress", out)
+    sh(["lake", "build", "bench"], d)
+    shutil.copy(d / ".lake/build/bin/bench", out)
 
 
 def run_bench(binary: Path, args: list) -> dict:
@@ -86,7 +85,7 @@ def run_bench(binary: Path, args: list) -> dict:
         sys.exit(f"{binary} failed ({p.returncode})")
     rows = {m[1]: int(m[2]) for m in map(BENCH_RE.match, p.stdout.splitlines()) if m}
     if not rows:
-        sys.exit(f"no BENCH lines from {binary}: is this bench-regress?")
+        sys.exit(f"no BENCH lines from {binary}: is this the bench?")
     return rows
 
 
@@ -171,9 +170,9 @@ def report(rows: dict, runs: int) -> int:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--build", nargs=2, metavar=("DIR", "OUT"),
-                    help="build bench-regress from a checkout, binary to OUT")
+                    help="build bench from a checkout, binary to OUT")
     ap.add_argument("--bench-from", metavar="DIR",
-                    help="with --build: take BenchRegress.lean from DIR, so "
+                    help="with --build: take Bench.lean from DIR, so "
                          "both sides are measured by the same instrument")
     ap.add_argument("--runs", type=int, default=30,
                     help="alternating runs per build (default: %(default)s)")

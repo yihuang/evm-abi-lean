@@ -8,7 +8,7 @@ name: Perf
 # walker with the body untouched.  Exact and cheap,
 # but it counts occurrences rather than executions, so it reports.
 #
-# `bench` measures `BenchRegress.lean`, one row per `encodeFast` arm, against
+# `bench` (Bench.lean) measures one keyed row per `encodeFast` arm, against
 # the merge base.  Instruction counts under callgrind are deterministic, so
 # they carry the threshold and this is the job that fails; wall clock runs
 # alongside because instructions are not time, and is advisory.
@@ -100,6 +100,14 @@ jobs:
           ./scripts/bench_ab.py --build /tmp/base /tmp/baseline --bench-from "$PWD" ||
             { echo "base=failed" >> "$GITHUB_OUTPUT"
               echo "::warning::the merge base does not build this revision's bench"; }
+
+      # Every accumulator is marked linear (`emptyLinear`), so a write that
+      # would have to copy panics under `LEAN_ABORT_ON_NONLINEAR=1` instead of
+      # regressing quietly.  One rep per bench row touches every encoder arm.
+      # `Tests` is checked by the build workflow, which sets the variable for
+      # the whole job: here `lean-action` has already built it without one.
+      - name: Linear writes
+        run: LEAN_ABORT_ON_NONLINEAR=1 /tmp/head --once > /dev/null
 
       - name: Instructions per row
         id: cg

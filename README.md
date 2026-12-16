@@ -463,8 +463,7 @@ The proof is built in incremental layers, each reusable independently:
 | **14. Compiler target** | `Compile` + `Compile.Decode` | The layout machine (`Acc`, its invariant `Acc.Inv` and one lemma per instruction) and the element loops; the component readers, element loops and compound clauses of the decoder; `Denotes` and `Reads` — the contracts every compiled codec is proved to satisfy |
 | **15. Compiler** | `Compile.Meta` | `abi_encoder` / `abi_decoder` / `abi_codec` — emit a codec specialised to one type, with its correctness theorems, at elaboration time |
 | **Tests** | `Tests` | Spec-vector encoding checks (sam, f, g), roundtrip regression, positive/negative canonical validation tests, packed encoding checks, builder and executable-encoder checks, offset-decoder checks (including degenerate and truncated buffers), human-readable ABI tests, compiled-codec checks against the same spec vectors, and its negative vectors |
-| **Bench** | `Bench` | `lake build bench` — `Spec.encode` vs `Spec.encodeByteArray` vs runtime `encode`, `Spec.decodeStrict` vs `decodeStrict`, compiled vs generic `encode`/`decodeStrict`, and the word codec against an unboxed-`Nat` and a four-limb ceiling |
-| **BenchRegress** | `BenchRegress` | `lake build bench-regress` — one keyed `BENCH <key> <ns/op> <bytes>` row per `encodeFast` arm; CI diffs these per row against the merge base under callgrind |
+| **Bench** | `Bench` | `lake build bench` — one binary, two halves: keyed `BENCH <key> <ns/op> <bytes>` regression rows, one per `encodeFast`/decoder arm (CI diffs these per row against the merge base under callgrind), and `--explore` sections comparing `Spec.encode` / `Spec.encodeByteArray` / runtime `encode`, `Spec.decodeStrict` / `decodeStrict`, compiled vs generic codecs, and the word codec probes |
 
 The separation of the **head/tail combinator (Parts)** from the **type-indexed codec (Spec)** is the key architectural decision:
 the combinatorial heart of the ABI offset arithmetic is proved once on `List Part`,
@@ -509,8 +508,9 @@ lake build Tests   # compile the test module
 The benchmark is not in `defaultTargets`, so CI does not pay for it:
 
 ```bash
-lake build bench && ./.lake/build/bin/bench                  # exploratory, prose
-lake build bench-regress && ./.lake/build/bin/bench-regress  # keyed rows, ns/op
+lake build bench
+./.lake/build/bin/bench             # keyed rows (ns/op), then the exploratory sections
+./.lake/build/bin/bench --explore   # only the exploratory sections
 ```
 
 See [docs/performance.md](docs/performance.md) for what it measures and the

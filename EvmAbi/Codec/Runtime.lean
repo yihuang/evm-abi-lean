@@ -48,18 +48,27 @@ def putBytesNBA (bs : ByteArray) : Builder :=
   simp [putBytesNBA, encodeBytesN]
 
 /-- Write an `address` from a packed 20-byte payload. -/
-def putAddressBA (bs : ByteArray) : Builder := putAddress bs.data.toList
+def putAddressBA (bs : ByteArray) : Builder :=
+  Builder.zeros 12 ++ Builder.chunk bs
 
-@[simp] theorem toList_putAddressBA (bs : ByteArray) :
+theorem toList_putAddressBA (bs : ByteArray) (h : bs.size = 20) :
     (putAddressBA bs).toList = encodeAddress bs.data.toList := by
-  simp [putAddressBA]
+  have hlen : bs.data.toList.length = 20 := by
+    rw [← Binary.ByteArray.size_eq_toList_length]; exact h
+  rw [putAddressBA, Builder.toList_append, Builder.toList_zeros, Builder.toList_chunk,
+    encodeAddress_eq _ hlen]
+
+theorem size_putAddressBA (bs : ByteArray) (h : bs.size = 20) :
+    (putAddressBA bs).size = 32 := by
+  rw [Builder.size_eq_length_toList, toList_putAddressBA bs h]
+  simp [encodeAddress]
 
 mutual
 /-- ABI encoder over packed values: same layout as `Spec.put`, `chunk`
 leaves for the payloads. -/
 def putBA : (t : Ty) → ValBA t → Builder
   | .uint _, ⟨w, _⟩ => putWord w
-  | .int _, ⟨i, _⟩ => putInt i
+  | .int _, ⟨w, _⟩ => putWord w
   | .bool, b => putBool b
   | .address, ⟨bs, _⟩ => putAddressBA bs
   | .bytesN _, ⟨bs, _⟩ => putBytesNBA bs
@@ -200,14 +209,15 @@ theorem toList_putBA (t : Ty) (v : ValBA t) :
       rw [putBA.eq_1, ValBA.toList.eq_1, Spec.encode, Spec.put.eq_1,
         toList_putWord, toList_putUint, encodeUint, Binary.UInt256.ofNat_toNat]
   | int m =>
-      obtain ⟨i, hi⟩ := v
-      rw [putBA.eq_2, ValBA.toList.eq_2, Spec.encode, Spec.put.eq_2]
+      obtain ⟨w, hw⟩ := v
+      rw [putBA.eq_2, ValBA.toList.eq_2, Spec.encode, Spec.put.eq_2,
+        toList_putWord, toList_putInt, encodeInt_toInt]
   | bool =>
       rw [putBA.eq_3, ValBA.toList.eq_3, Spec.encode, Spec.put.eq_3]
   | address =>
       obtain ⟨bs, hbs⟩ := v
       rw [putBA.eq_4, ValBA.toList.eq_4, Spec.encode, Spec.put.eq_4]
-      rw [toList_putAddressBA, toList_putAddress]
+      rw [toList_putAddressBA bs hbs, toList_putAddress]
   | bytesN m =>
       obtain ⟨bs, hbs⟩ := v
       rw [putBA.eq_5, ValBA.toList.eq_5, Spec.encode, Spec.put.eq_5]
@@ -268,7 +278,9 @@ termination_by ts => sizeOf ts
 end
 
 /-- **Runtime ABI encoder**: the efficient path users run — `ValBA`
-values, `ByteArray` output, one builder pass. -/
+values, `ByteArray` output, one builder pass.  The result is marked linear
+(`emptyLinear`): reusing it non-linearly copies, or panics under
+`LEAN_ABORT_ON_NONLINEAR=1`. -/
 def encode (t : Ty) (v : ValBA t) : ByteArray := (putBA t v).run
 
 /-- The runtime encoder denotes the spec encoder of the same value. -/

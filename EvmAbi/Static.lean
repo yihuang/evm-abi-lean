@@ -224,7 +224,7 @@ def bytesNPrefix (n : Nat) (h32 : n ≤ 32) : PrefixCodec (List UInt8) where
     have htk := take_append_of_length
       (xs := bs ++ List.replicate (32 - bs.length) 0) (ys := []) hlen
     rw [List.append_nil] at htk
-    rw [htk, take_append_of_length h, drop_append_of_length h, if_pos ⟨h, by rw [h]⟩]
+    rw [htk, take_append_of_length h, drop_append_of_length h, ite_eq_left ⟨h, by rw [h]⟩]
 
 /-! ## Builder form (roadmap node 9)
 
@@ -240,6 +240,36 @@ theorem encodeUint_eq (n : Nat) : encodeUint n = encodeBEU 32 n := by
   have h : 256 ^ 32 ∣ 2 ^ 256 := by omega
   simp [encodeUint, bytesOfWord, UInt256.toBEBytes, UInt256.toNat_ofNat,
     UInt256.byteSize, UInt256.size, encodeBEU_mod_of_dvd h]
+
+/-- A word's own two's-complement interpretation encodes back to its bytes:
+`encodeInt` is just the `UInt256` word seen as a signed number. -/
+theorem encodeInt_toInt (w : UInt256) : encodeInt w.toInt = bytesOfWord w := by
+  have hwlt : w.toNat < 2 ^ 256 := by simpa [UInt256.size] using w.toNat_lt
+  unfold encodeInt bytesOfWord UInt256.toBEBytes
+  rw [encodeUint_eq]
+  change encodeBEU 32 (if 0 ≤ w.toInt then w.toInt.toNat else 2 ^ 256 - (-w.toInt).toNat)
+      = encodeBEU 32 w.toNat
+  by_cases h : w.toNat < 2 ^ 255
+  · have hpos : 0 ≤ w.toInt := by
+      unfold UInt256.toInt
+      rw [ite_eq_left h]
+      exact Int.natCast_nonneg _
+    have htoNat : w.toInt.toNat = w.toNat := by
+      unfold UInt256.toInt
+      rw [ite_eq_left h]
+      simp
+    rw [ite_eq_left hpos, htoNat]
+  · have hneg : ¬ 0 ≤ w.toInt := by
+      unfold UInt256.toInt
+      rw [ite_eq_right h]
+      omega
+    have hmag : (-w.toInt).toNat = 2 ^ 256 - w.toNat := by
+      unfold UInt256.toInt
+      rw [ite_eq_right h]
+      omega
+    rw [ite_eq_right hneg, hmag]
+    have hsub : 2 ^ 256 - (2 ^ 256 - w.toNat) = w.toNat := by omega
+    rw [hsub]
 
 /-- **An `address` word is twelve zeros and the address itself.**
 
@@ -299,11 +329,11 @@ theorem decodeUint_eq_window (buf : List UInt8) :
   rw [decodeUint, natAt, wordAt]
   by_cases hb : 32 ≤ buf.length
   · have hl : ((buf.drop (32 * 0)).take 32).length = 32 := by simp; omega
-    rw [if_pos hl, if_pos hb]
+    rw [ite_eq_left hl, ite_eq_left hb]
     simp only [Option.map_some, Nat.mul_zero, List.drop_zero]
     rw [UInt256.toNat_ofBEBytes_of_length (by simpa using hl)]
   · have hl : ¬ ((buf.drop (32 * 0)).take 32).length = 32 := by simp; omega
-    rw [if_neg hl, if_neg hb]; rfl
+    rw [ite_eq_right hl, ite_eq_right hb]; rfl
 
 /-- **`decodeAddress` is a byte test and a slice.**  Both of the decoder's
 steps -- the `< 2 ^ 160` guard and the `encodeBEU 20` re-expansion -- are
@@ -318,19 +348,19 @@ theorem decodeAddress_eq_window (buf : List UInt8) :
   by_cases hb : 32 ≤ buf.length
   · have h32 : (buf.take 32).length = 32 := by simp; omega
     have hd : ((buf.take 32).drop 12).length = 20 := by simp [h32]
-    rw [if_pos hb]
+    rw [ite_eq_left hb]
     dsimp only
     by_cases hz : (buf.take 32).take 12 = List.replicate 12 0
     · -- the guard holds, and the re-expansion returns the bytes it read
       have hsplit := address_split h32
       rw [hz, decodeBEU_replicate_zero, Nat.zero_mul, Nat.zero_add] at hsplit
-      rw [dif_pos ((address_zero_prefix_iff h32).mpr hz), hsplit, ← hd,
-        encodeBEU_decodeBEU, if_pos ⟨hb, hz⟩]
-    · rw [dif_neg (fun hc => hz ((address_zero_prefix_iff h32).mp hc)),
-        if_neg (fun h => hz h.2)]
-  · rw [if_neg hb]
+      rw [dite_eq_left ((address_zero_prefix_iff h32).mpr hz), hsplit, ← hd,
+        encodeBEU_decodeBEU, ite_eq_left ⟨hb, hz⟩]
+    · rw [dite_eq_right (fun hc => hz ((address_zero_prefix_iff h32).mp hc)),
+        ite_eq_right (fun h => hz h.2)]
+  · rw [ite_eq_right hb]
     dsimp only
-    rw [if_neg (fun h => hb h.1)]
+    rw [ite_eq_right (fun h => hb h.1)]
 
 theorem toList_chunk_encodeBEBytes (k n : Nat) :
     (Builder.chunk (encodeBEBytes k n)).toList = encodeBEU k n := by
@@ -367,10 +397,19 @@ def putInt (i : Int) : Builder :=
 
 
 /-- Write a `bool` word. -/
-def putBool (b : Bool) : Builder := putUint (if b then 1 else 0)
+def putBool (b : Bool) : Builder :=
+  Builder.chunk (if b then Chunks.wordOneBuf else Chunks.zeroBuf)
 
 @[simp] theorem toList_putBool (b : Bool) : (putBool b).toList = encodeBool b := by
-  simp [putBool, encodeBool]
+  cases b
+  · simp [putBool, encodeBool, Builder.toList_chunk, Chunks.data_toList_zeroBuf,
+      encodeUint_eq, encodeBEU_zero]
+  · simp [putBool, encodeBool, Builder.toList_chunk, Chunks.data_toList_wordOneBuf,
+      encodeUint_eq]
+
+theorem size_putBool (b : Bool) : (putBool b).size = 32 := by
+  rw [Builder.size_eq_length_toList, toList_putBool]
+  simp [encodeBool]
 
 
 /-- Write an `address` word. -/
