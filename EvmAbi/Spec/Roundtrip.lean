@@ -77,7 +77,7 @@ theorem decodeElem_roundtrip (t : Ty) (v : t.Val)
     have hb' : (encode t v ++ (encodeTails zs ++ rest)).length < 2 ^ 256 := by
       grind [List.length_drop]
     have hr := decode_roundtrip t v (encodeTails zs ++ rest) hb'
-    simp only [decodeElem, hs, hnat, if_true]
+    simp only [decodeElem, hs, hnat, ite_true]
     rw [show (encodeParts (xs ++ partOf t v :: zs) ++ rest).drop E =
         encode t v ++ (encodeTails zs ++ rest) from by rw [hE, hdropTail]]
     rw [hr]
@@ -214,7 +214,7 @@ theorem decode_roundtrip (t : Ty) (v : t.Val)
       have hle : m.bits ≤ 256 := by unfold Width.bits; omega
       have hdec : decodeInt (encodeInt i ++ rest) = some i :=
         decodeInt_append h0 hle hi.1 hi.2 rest
-      simp only [encode, put, decode, toList_putInt, hdec, dif_pos hi]
+      simp only [encode, put, decode, toList_putInt, hdec, dite_eq_left hi]
       simp [encodeInt, length_encodeUint]
   | bool =>
       simp only [encode, put, decode, toList_putBool]
@@ -225,7 +225,7 @@ theorem decode_roundtrip (t : Ty) (v : t.Val)
         decodeAddress_append bs rest hbs
       have hlen : (encodeAddress bs).length = 32 := by
         simp [encodeAddress, length_encodeUint]
-      simp only [encode, put, decode, toList_putAddress, hdec, dif_pos hbs, hlen,
+      simp only [encode, put, decode, toList_putAddress, hdec, dite_eq_left hbs, hlen,
         drop_append_of_length]
   | bytesN m =>
       obtain ⟨bs, hbs⟩ := v
@@ -234,7 +234,7 @@ theorem decode_roundtrip (t : Ty) (v : t.Val)
         decodeBytesN_append hle hbs rest
       have hlen : (encodeBytesN bs).length = 32 :=
         length_encodeBytesN (by omega)
-      simp only [encode, put, decode, toList_putBytesN, hdec, dif_pos hbs, hlen,
+      simp only [encode, put, decode, toList_putBytesN, hdec, dite_eq_left hbs, hlen,
         drop_append_of_length]
   | bytes =>
       obtain ⟨bs, hlb⟩ := v
@@ -287,7 +287,7 @@ theorem decode_roundtrip (t : Ty) (v : t.Val)
           rw [hcnt] at hk'
           obtain rfl := Option.some.inj hk'
           -- the length word is the value's own length, which its type bounds
-          rw [dif_pos hlk, ← List.drop_drop,
+          rw [dite_eq_left hlk, ← List.drop_drop,
             show (encodeUint vs.length ++ (encodeParts (vs.map (partOf t)) ++ rest)).drop 32 =
                 encodeParts (vs.map (partOf t)) ++ rest from
               drop_append_of_length (length_encodeUint _)]

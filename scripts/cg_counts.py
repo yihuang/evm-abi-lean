@@ -18,7 +18,7 @@ separately and subtracted: without that a 2 us row sits under a constant so
 much larger that a 50% regression in it reads as rounding.
 
 Usage:
-    ./cg_counts.py --snapshot ./bench-regress out.json
+    ./cg_counts.py --snapshot ./bench out.json
     ./cg_counts.py --diff before.json after.json [--threshold 0.02]
 """
 
@@ -60,7 +60,7 @@ def keys_of(binary: Path) -> list:
         sys.exit(f"{binary} failed ({p.returncode})")
     keys = [m[1] for m in map(BENCH_RE.match, p.stdout.splitlines()) if m]
     if not keys:
-        sys.exit(f"no BENCH lines from {binary}: is this bench-regress?")
+        sys.exit(f"no BENCH lines from {binary}: is this the bench?")
     return keys
 
 

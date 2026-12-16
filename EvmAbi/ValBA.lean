@@ -36,7 +36,9 @@ mutual
 @[reducible]
 def ValBA : Ty → Type
   | uint m => { w : Binary.UInt256 // w.toNat < 2 ^ m.bits }
-  | int m => { i : Int // -((2 ^ (m.bits - 1) : Nat) : Int) ≤ i ∧ i < ((2 ^ (m.bits - 1) : Nat) : Int) }
+  | int m => { w : Binary.UInt256 //
+      -((2 ^ (m.bits - 1) : Nat) : Int) ≤ w.toInt ∧
+        w.toInt < ((2 ^ (m.bits - 1) : Nat) : Int) }
   | .bool => Bool
   | address => { bs : ByteArray // bs.size = 20 }
   | bytesN m => { bs : ByteArray // bs.size = m.bytes }
@@ -58,7 +60,7 @@ mutual
 structure, payloads converted by `ByteArray.data.toList`. -/
 def ValBA.toList : (t : Ty) → ValBA t → t.Val
   | uint _, ⟨w, h⟩ => ⟨w.toNat, h⟩
-  | int _, ⟨i, h⟩ => ⟨i, h⟩
+  | int _, ⟨w, h⟩ => ⟨w.toInt, h⟩
   | .bool, b => b
   | address, ⟨bs, h⟩ => ⟨bs.data.toList, by
       rw [← Binary.ByteArray.size_eq_toList_length]
@@ -103,7 +105,18 @@ def ValBA.ofList : (t : Ty) → t.Val → ValBA t
       · exact h
       · exact Nat.lt_of_lt_of_le h
           (Nat.pow_le_pow_right (by omega) (by simp [Width.bits]; omega))⟩
-  | int m, ⟨i, h⟩ => ⟨i, h⟩
+  | int m, ⟨i, h⟩ =>
+      have hb0 : 0 < m.bits := by
+        unfold Width.bits
+        have := m.idx.isLt
+        omega
+      have hb : m.bits ≤ 256 := by
+        unfold Width.bits
+        have := m.idx.isLt
+        omega
+      ⟨Binary.UInt256.ofInt i, by
+        rw [Binary.UInt256.toInt_ofInt_of_bounds hb0 hb h]
+        exact h⟩
   | .bool, b => b
   | address, ⟨bs, h⟩ => ⟨bs.toByteArray, by rw [List.size_toByteArray]; exact h⟩
   | bytesN m, ⟨bs, h⟩ => ⟨bs.toByteArray, by rw [List.size_toByteArray]; exact h⟩
@@ -120,6 +133,14 @@ def TupleValBA.ofList : (ts : List Ty) → TupleVal ts → TupleValBA ts
   | t :: ts, (v, vs) => (ValBA.ofList t v, TupleValBA.ofList ts vs)
 termination_by ts => (sizeOf ts, 1)
 end
+
+/-- Build a runtime signed integer from its `Int` denotation.  The runtime
+value is the two's-complement word; this is the construction helper for code
+that works with `Int` values. -/
+def ValBA.intMk {m : Width} (i : Int)
+    (h : -((2 ^ (m.bits - 1) : Nat) : Int) ≤ i ∧
+      i < ((2 ^ (m.bits - 1) : Nat) : Int)) : ValBA (.int m) :=
+  ValBA.ofList (.int m) ⟨i, h⟩
 
 /-- A `List.map` whose function is pointwise the identity is the identity —
 the `ofList` roundtrip applied elementwise. -/
@@ -145,7 +166,17 @@ theorem ValBA.toList_ofList (t : Ty) (v : t.Val) :
         (Nat.pow_le_pow_right (by omega) (by simp [Width.bits]; omega))
   | int m =>
       obtain ⟨i, h⟩ := v
+      refine Subtype.ext ?_
       rw [ValBA.ofList.eq_2, ValBA.toList.eq_2]
+      have hb0 : 0 < m.bits := by
+        unfold Width.bits
+        have := m.idx.isLt
+        omega
+      have hb : m.bits ≤ 256 := by
+        unfold Width.bits
+        have := m.idx.isLt
+        omega
+      exact Binary.UInt256.toInt_ofInt_of_bounds hb0 hb h
   | bool => rw [ValBA.ofList.eq_3, ValBA.toList.eq_3]
   | address =>
       obtain ⟨bs, h⟩ := v
@@ -219,8 +250,11 @@ theorem ValBA.toList_injective (t : Ty) {v w : ValBA t}
       obtain ⟨n, hn⟩ := v; obtain ⟨n', hn'⟩ := w
       grind [ValBA.toList, Binary.UInt256.toNat_inj]
   | int m =>
-      obtain ⟨i, hi⟩ := v; obtain ⟨i', hi'⟩ := w
-      grind [ValBA.toList]
+      obtain ⟨x, hx⟩ := v; obtain ⟨y, hy⟩ := w
+      have hi : x.toInt = y.toInt := by
+        have h' := congrArg Subtype.val h
+        simpa [ValBA.toList] using h'
+      exact Subtype.ext (Binary.UInt256.toInt_inj hi)
   | bool => grind [ValBA.toList]
   | address =>
       obtain ⟨a, ha⟩ := v; obtain ⟨b, hb⟩ := w

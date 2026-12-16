@@ -175,7 +175,7 @@ def uintPackedPrefix (m : Nat) (hm : 0 < m) (h8 : 8 ∣ m) : PrefixCodec Nat whe
     have hlen : (encodeBEU (m / 8) n).length = m / 8 := length_encodeBEU _ _
     have htake : (encodeBEU (m / 8) n).take (m / 8) = encodeBEU (m / 8) n :=
       List.take_of_length_le (by omega)
-    rw [if_pos ⟨hm, by omega, by rw [htake, hlen]⟩, htake,
+    rw [ite_eq_left ⟨hm, by omega, by rw [htake, hlen]⟩, htake,
       decodeBEU_encodeBEU (by rw [← pow_eq_256 m h8]; exact hn)]
 
 /-- The packed `intM` codec. -/
@@ -193,7 +193,7 @@ def intPackedPrefix (m : Nat) (hm : 0 < m) (h8 : 8 ∣ m) : PrefixCodec Int wher
         have hlt_nat : i.toNat < 2 ^ (m - 1) := by omega
         exact Nat.lt_of_lt_of_le hlt_nat (Nat.pow_le_pow_right (by decide) (by omega))
       have h_enc : encodeIntPacked m i = encodeUintPacked m i.toNat := by
-        rw [encodeIntPacked, if_pos hi0]
+        rw [encodeIntPacked, ite_eq_left hi0]
       rw [h_enc, decodeIntPacked]
       have hdec : decodeUintPacked m (encodeUintPacked m i.toNat) = some i.toNat :=
         (uintPackedPrefix m hm h8).dec_enc i.toNat hn
@@ -202,13 +202,13 @@ def intPackedPrefix (m : Nat) (hm : 0 < m) (h8 : 8 ∣ m) : PrefixCodec Int wher
         have hp : ((2 ^ (m - 1) : Nat) : Int) = (2 : Int) ^ (m - 1) := by
           simp [Int.natCast_pow]
         omega
-      rw [if_pos hlt_int, Int.toNat_of_nonneg hi0]
+      rw [ite_eq_left hlt_int, Int.toNat_of_nonneg hi0]
     · have hpos_neg : 0 ≤ -i := by omega
       have heq_toNat : ((-i).toNat : Int) = -i := Int.toNat_of_nonneg hpos_neg
       have h_abs : (-i).toNat ≤ 2 ^ (m - 1) := by omega
       have hrng := twoComp_neg_range (m := m) hm i hi0 h_abs
       have h_enc : encodeIntPacked m i = encodeUintPacked m (2 ^ m - (-i).toNat) := by
-        rw [encodeIntPacked, if_neg hi0]
+        rw [encodeIntPacked, ite_eq_right hi0]
       rw [h_enc, decodeIntPacked]
       have hdec : decodeUintPacked m (encodeUintPacked m (2 ^ m - (-i).toNat)) =
           some (2 ^ m - (-i).toNat) :=
@@ -218,7 +218,7 @@ def intPackedPrefix (m : Nat) (hm : 0 < m) (h8 : 8 ∣ m) : PrefixCodec Int wher
         have hp : ((2 ^ (m - 1) : Nat) : Int) = (2 : Int) ^ (m - 1) := by
           simp [Int.natCast_pow]
         omega
-      rw [if_neg h_not_lt_int]
+      rw [ite_eq_right h_not_lt_int]
       have hle : (-i).toNat ≤ 2 ^ m :=
         Nat.le_trans h_abs (Nat.pow_le_pow_right (by decide) (by omega))
       have hgoal : (↑(2 ^ m - (-i).toNat) : Int) - ((2 ^ m : Nat) : Int) = i := by
@@ -416,7 +416,7 @@ theorem length_encodePacked : (t : Ty) → t.isStatic = true → (v : t.Val) →
         simpa [isStatic, Bool.and_eq_true] using hs
       have hss : (head.isStatic && allStatic tail) = true := by simpa [Bool.and_eq_true] using hst
       simp only [encodePacked, putPacked, packedSize, Builder.toList_append, List.length_append]
-      rw [if_pos hss]
+      rw [ite_eq_left hss]
       change (encodePacked head v).length + (encodePackedTuple tail vs).length =
         head.packedSize + packedSizeSum tail
       rw [length_encodePacked head hst.1 v, length_encodePackedTuple tail hst.2 vs]
@@ -495,7 +495,7 @@ theorem decodePackedElem_append : (t : Ty) → t.isStatic = true →
       have h8 : 8 ∣ m.bits := ⟨m.idx.val + 1, by unfold Width.bits; omega⟩
       have hdec := decodeUintPacked_append m.bits n hm h8 hn head
       simp only [decodePackedElem, encodePacked, putPacked, toList_ofList, hdec]
-      rw [drop_append_of_length (by rw [encodeUintPacked, length_encodeBEU])]; exact dif_pos hn
+      rw [drop_append_of_length (by rw [encodeUintPacked, length_encodeBEU])]; exact dite_eq_left hn
   | .int m, hs, ⟨i, hi⟩, head, tails, E => by
       have h0 : 0 < m.bits := by unfold Width.bits; omega
       have h8 : 8 ∣ m.bits := ⟨m.idx.val + 1, by unfold Width.bits; omega⟩
@@ -503,7 +503,7 @@ theorem decodePackedElem_append : (t : Ty) → t.isStatic = true →
       have hlen : (encodeIntPacked m.bits i).length = m.bits / 8 := by
         rw [encodeIntPacked, encodeUintPacked, length_encodeBEU]
       simp only [decodePackedElem, encodePacked, putPacked, toList_ofList, hdec]
-      rw [drop_append_of_length hlen]; exact dif_pos hi
+      rw [drop_append_of_length hlen]; exact dite_eq_left hi
   | .bool, hs, b, head, tails, E => by
       simp only [decodePackedElem, encodePacked, putPacked, toList_ofList]
       rw [decodeBoolPacked_append b head,
@@ -511,11 +511,11 @@ theorem decodePackedElem_append : (t : Ty) → t.isStatic = true →
   | .address, hs, ⟨bs, hbs⟩, head, tails, E => by
       have hdec := decodeAddressPacked_append bs hbs head
       simp only [decodePackedElem, encodePacked, putPacked, toList_ofList, hdec]
-      rw [drop_append_of_length (by simp [encodeAddressPacked, hbs])]; exact dif_pos hbs
+      rw [drop_append_of_length (by simp [encodeAddressPacked, hbs])]; exact dite_eq_left hbs
   | .bytesN m, hs, ⟨bs, hbs⟩, head, tails, E => by
       have hdec := decodeBytesNPacked_append bs hbs head
       simp only [decodePackedElem, encodePacked, putPacked, toList_ofList, hdec]
-      rw [drop_append_of_length (by simp [encodeBytesNPacked, hbs])]; exact dif_pos hbs
+      rw [drop_append_of_length (by simp [encodeBytesNPacked, hbs])]; exact dite_eq_left hbs
   | .bytes, hs, _, _, _, _ | .string, hs, _, _, _, _ | .array _, hs, _, _, _, _ => by
       simp [isStatic] at hs
   | .fixedArray t n _, hs, ⟨vs, hvs⟩, head, tails, E => by

@@ -151,14 +151,14 @@ theorem dvd_headSize_static : (t : Ty) → t.isStatic = true → 32 ∣ t.headSi
   | fixedArray t n _, hs => by
       have hst : t.isStatic = true := by simp only [isStatic] at hs; exact hs
       obtain ⟨k, hk⟩ := dvd_headSize_static t hst
-      exact ⟨n * k, by simp only [headSize]; rw [if_pos hst, hk]; ac_rfl⟩
+      exact ⟨n * k, by simp only [headSize]; rw [ite_eq_left hst, hk]; ac_rfl⟩
   | tuple head tail, hs => by
       have hst : head.isStatic = true ∧ allStatic tail = true := by
         simpa [isStatic, Bool.and_eq_true] using hs
       have hss : (head.isStatic && allStatic tail) = true := by simpa [Bool.and_eq_true] using hst
       obtain ⟨k1, hk1⟩ := dvd_headSize_static head hst.1
       obtain ⟨k2, hk2⟩ := dvd_headSizeSum_static tail hst.2
-      exact ⟨k1 + k2, by simp only [headSize]; rw [if_pos hss, hk1, hk2]; omega⟩
+      exact ⟨k1 + k2, by simp only [headSize]; rw [ite_eq_left hss, hk1, hk2]; omega⟩
 termination_by t => 2 * sizeOf t
 
 /-- The head size sum of an all-static type list is 32-byte aligned. -/
@@ -211,14 +211,14 @@ theorem encode_length_static : (t : Ty) → t.isStatic = true → (v : t.Val) �
             · simp only [tailSizes, Part.tailSize, ih2]
       simp only [encode, put]
       rw [<- encodeParts, length_encodeParts, (hlen vs).1, (hlen vs).2, hvs, Nat.add_zero,
-        headSize, if_pos hst]
+        headSize, ite_eq_left hst]
   | tuple head tail, hs, (v, vs) => by
       have hst : head.isStatic = true ∧ allStatic tail = true := by
         simpa [isStatic, Bool.and_eq_true] using hs
       have hss : (head.isStatic && allStatic tail) = true := by simpa [Bool.and_eq_true] using hst
       have hgoal : headSize (tuple head tail) = head.headSize + headSizeSum tail := by
         simp only [headSize]
-        rw [if_pos hss]
+        rw [ite_eq_left hss]
       rw [hgoal]
       simp only [encode, put]
       rw [← encodeParts, length_encodeParts, partOf_static head v hst.1]
@@ -539,13 +539,13 @@ theorem encodeInt_eq_encodeUint_of_decodeInt {buf : List UInt8} {i : Int} {x : N
   have hxi : (if x < 2 ^ 255 then (x : Int) else (x : Int) - 2 ^ 256) = i := by
     simpa [decodeInt, hdu] using hdi
   by_cases hx2 : x < 2 ^ 255
-  · rw [if_pos hx2] at hxi
+  · rw [ite_eq_left hx2] at hxi
     subst hxi
-    rw [encodeInt, if_pos (by omega)]
+    rw [encodeInt, ite_eq_left (by omega)]
     rfl
-  · rw [if_neg hx2] at hxi
+  · rw [ite_eq_right hx2] at hxi
     subst hxi
-    rw [encodeInt, if_neg (by omega)]
+    rw [encodeInt, ite_eq_right (by omega)]
     congr 1; omega
 
 /-- The `bool` decoder succeeds exactly on the canonical boolean words. -/
@@ -582,7 +582,7 @@ theorem take_eq_encodeBytes_of_decodeBytesPrefix (buf : List UInt8) (bs : List U
       by_cases hc : len < 2 ^ 64 ∧ ((buf.drop 32).take len).length = len ∧
           ((buf.drop 32).drop len).take ((32 - len % 32) % 32) =
             List.replicate ((32 - len % 32) % 32) 0
-      · rw [if_pos hc] at h
+      · rw [ite_eq_left hc] at h
         obtain ⟨hbs, hm⟩ := Prod.mk.inj (Option.some.inj h)
         have htake32 := take_32_eq_encodeUint_of_natAt buf 0 len hlen
         simp only [Nat.mul_zero, List.drop_zero] at htake32
@@ -594,7 +594,7 @@ theorem take_eq_encodeBytes_of_decodeBytesPrefix (buf : List UInt8) (bs : List U
             rw [← List.take_add]; congr 1; omega
           rw [hsplit, htake32, List.take_add, hbs, hc.2.2, encodeBytes, pad32, ← hblen]
         · rw [encodeBytes, List.length_append, length_encodeUint, length_pad32, ← hblen]; omega
-      · rw [if_neg hc] at h; contradiction
+      · rw [ite_eq_right hc] at h; contradiction
 
 
 /-! ## the linear decoder -/
@@ -811,14 +811,14 @@ theorem decode_static_append (t : Ty) (hs : t.isStatic = true) (v : t.Val) (rest
           (Nat.lt_of_lt_of_le hn (Nat.pow_le_pow_right (n := 2) (by decide)
             (by unfold Width.bits; omega)))
       simp only [encode, put, decode, toList_putUint, headSize, hdec]
-      exact dif_pos hn
+      exact dite_eq_left hn
   | int m =>
       obtain ⟨i, hi⟩ := v
       have hb : 0 < m.bits ∧ m.bits ≤ 256 := by unfold Width.bits; omega
       have hdec : decodeInt (encodeInt i ++ rest) = some i :=
         decodeInt_append hb.1 hb.2 hi.1 hi.2 rest
       simp only [encode, put, decode, toList_putInt, headSize, hdec]
-      exact dif_pos hi
+      exact dite_eq_left hi
   | bool =>
       simp only [encode, put, decode, toList_putBool, headSize]
       rw [decodeBool_append v rest]
@@ -828,7 +828,7 @@ theorem decode_static_append (t : Ty) (hs : t.isStatic = true) (v : t.Val) (rest
       have hdec : decodeAddress (encodeAddress bs ++ rest) = some bs :=
         decodeAddress_append bs rest hbs
       have hlen : (encodeAddress bs).length = 32 := by simp [encodeAddress, length_encodeUint]
-      simp only [encode, put, decode, toList_putAddress, headSize, hdec, dif_pos hbs, hlen,
+      simp only [encode, put, decode, toList_putAddress, headSize, hdec, dite_eq_left hbs, hlen,
         drop_append_of_length]
   | bytesN m =>
       obtain ⟨bs, hbs⟩ := v
@@ -836,7 +836,7 @@ theorem decode_static_append (t : Ty) (hs : t.isStatic = true) (v : t.Val) (rest
       have hdec : decodeBytesN m.bytes (encodeBytesN bs ++ rest) = some bs :=
         decodeBytesN_append hle hbs rest
       have hlen : (encodeBytesN bs).length = 32 := length_encodeBytesN (by omega)
-      simp only [encode, put, decode, toList_putBytesN, headSize, hdec, dif_pos hbs, hlen,
+      simp only [encode, put, decode, toList_putBytesN, headSize, hdec, dite_eq_left hbs, hlen,
         drop_append_of_length]
   | bytes | string | array _ => simp [isStatic] at hs
   | fixedArray t n _ =>
@@ -850,7 +850,7 @@ theorem decode_static_append (t : Ty) (hs : t.isStatic = true) (v : t.Val) (rest
       have hdr : (encodeHeads (n * t.headSize) (vs.map (partOf t)) ++ rest).drop
           (n * t.headSize) = rest := by
         rw [drop_append_of_length (by rw [length_encodeHeads, hlen])]
-      simp only [encode, put, decode, headSize, hst, if_true]
+      simp only [encode, put, decode, headSize, hst, ite_true]
       rw [← encodeParts, hbuf, hdr,
         decodeElems_static_append t hst vs n hvs (n * t.headSize) rest rest]
   | tuple head tail =>
@@ -871,7 +871,7 @@ theorem decode_static_append (t : Ty) (hs : t.isStatic = true) (v : t.Val) (rest
             (partOf head vh :: partsOfTuple tail vtail) ++ rest).drop
           (head.headSize + headSizeSum tail) = rest := by
         rw [drop_append_of_length (by rw [length_encodeHeads, hlen])]
-      simp only [encode, put, decode, headSize, hss, if_true]
+      simp only [encode, put, decode, headSize, hss, ite_true]
       rw [← encodeParts, hbuf, hdr, partOf_static head vh hst.1, encodeHeads_cons_static,
         show (put head vh).toList = encode head vh from rfl, List.append_assoc]
       rw [decodeElem_static_append head hst.1 vh

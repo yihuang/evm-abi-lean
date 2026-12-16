@@ -60,7 +60,9 @@ def readUint (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.uint m) 
   | some w =>
       if hm : 256 ≤ m.bits then
         some (⟨w, toNat_lt_two_pow_of_le w hm⟩, 32)
-      else if h : w.toNat < 2 ^ m.bits then some (⟨w, h⟩, 32) else none
+      else if hfit : uintFits m w then
+        some (⟨w, (uintFits_true m w).mp hfit⟩, 32)
+      else none
   | none => none
 
 theorem reads_uint (m : Width) : Reads (.uint m) (readUint m) := by
@@ -68,11 +70,7 @@ theorem reads_uint (m : Width) : Reads (.uint m) (readUint m) := by
 
 /-- Read an `intM`. -/
 def readInt (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.int m) × Nat) :=
-  match decodeIntBA ba off with
-  | some i => if h : -((2 ^ (m.bits - 1) : Nat) : Int) ≤ i ∧ i < ((2 ^ (m.bits - 1) : Nat) : Int) then
-      some (⟨i, h⟩, 32)
-    else none
-  | none => none
+  decodeIntBAVal m ba off
 
 theorem reads_int (m : Width) : Reads (.int m) (readInt m) := by
   intro ba off; rw [decodeBAValFast.eq_2]; rfl
@@ -104,38 +102,17 @@ def readBytesN (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.bytesN
 theorem reads_bytesN (m : Width) : Reads (.bytesN m) (readBytesN m) := by
   intro ba off; rw [decodeBAValFast.eq_5]; rfl
 
-/-- A prefix-decoded payload is bounded by its own length word — the bound
-the `bytes` and `string` values carry. -/
-theorem size_lt_of_decodeBytesPrefixBAVal {ba : ByteArray} {off : Nat}
-    {bs : ByteArray} {n : Nat} (hp : decodeBytesPrefixBAVal ba off = some (bs, n)) :
-    bs.size < 2 ^ 64 := by
-  grind [decodeBytesPrefixBAVal_eq, decodeBytesPrefixBA_eq, length_lt_of_decodeBytesPrefix,
-    Binary.ByteArray.size_eq_toList_length]
-
-/-- The same bound, transported onto a string through the UTF-8 decode. -/
-theorem size_toUTF8_lt_of_decodeBytesPrefixBAVal {ba : ByteArray} {off : Nat}
-    {bs : ByteArray} {n : Nat} {s : String}
-    (hp : decodeBytesPrefixBAVal ba off = some (bs, n))
-    (hs : String.fromUTF8? bs = some s) : s.toUTF8.size < 2 ^ 64 := by
-  grind [decodeBytesPrefixBAVal_eq, decodeBytesPrefixBA_eq, dataToList_toByteArray,
-    size_toUTF8_lt_of_decodeBytesPrefix]
-
-/-- Read dynamic `bytes`. -/
+/-- Read dynamic `bytes`: the packed payload reader, whose bound proof rides
+along. -/
 def readBytes (ba : ByteArray) (off : Nat) : Option (ValBA .bytes × Nat) :=
-  match hp : decodeBytesPrefixBAVal ba off with
-  | some (bs, n) => some (⟨bs, size_lt_of_decodeBytesPrefixBAVal hp⟩, n)
-  | none => none
+  decodeBytesBAVal ba off
 
 theorem reads_bytes : Reads .bytes readBytes := by
   intro ba off; rw [decodeBAValFast.eq_6]; rfl
 
-/-- Read a `string`. -/
+/-- Read a `string`: the packed payload reader, UTF-8 check included. -/
 def readString (ba : ByteArray) (off : Nat) : Option (ValBA .string × Nat) :=
-  match hp : decodeBytesPrefixBAVal ba off with
-  | some (bs, n) => match hs : String.fromUTF8? bs with
-      | some s => some (⟨s, size_toUTF8_lt_of_decodeBytesPrefixBAVal hp hs⟩, n)
-      | none => none
-  | none => none
+  decodeStringBAVal ba off
 
 theorem reads_string : Reads .string readString := by
   intro ba off; rw [decodeBAValFast.eq_7]; rfl
@@ -241,6 +218,110 @@ theorem elems_eq {t : Ty} {mk : (ByteArray → Nat → Option (ValBA t × Nat)) 
     ∀ k, elems mk d k = decodeElemsBAVal t k
   | 0 => by rw [decodeElemsBAVal]; rfl
   | k + 1 => by rw [decodeElemsBAVal, elems, elems_eq he k, he]
+
+/-- The static-element version of `elems`: the component is read inline by `d`
+and the loop threads only the head cursor, with no `GetBA` bind per element. -/
+@[specialize] def elemsStatic {t : Ty}
+    (d : ByteArray → Nat → Option (ValBA t × Nat)) :
+    (k : Nat) → GetBA ({ vs : List (ValBA t) // vs.length = k })
+  | 0 =>
+      ⟨fun _ ho to E => some ⟨⟨[], rfl⟩, ho, to, E⟩⟩
+  | k + 1 =>
+      ⟨fun ba ho to E =>
+        match d ba ho with
+        | none => none
+        | some (v, n) =>
+            match (elemsStatic d k).run ba (ho + n) to E with
+            | none => none
+            | some r =>
+                some ⟨⟨v :: r.val.val, by simp [r.val.property]⟩,
+                  r.head, r.tails, r.frontier⟩⟩
+
+theorem elemsStatic_eq_elems (d : ByteArray → Nat → Option (ValBA t × Nat)) :
+    ∀ k, elemsStatic d k = elems elemStatic d k
+  | 0 => rfl
+  | k + 1 => by
+      apply getBA_ext
+      funext ba ho to E
+      simp only [elemsStatic, elems, elemStatic, GetBA.bind_run, GetBA.pure_run]
+      rw [elemsStatic_eq_elems d k]
+      cases h : d ba ho with
+      | none => simp
+      | some p =>
+          obtain ⟨v, n⟩ := p
+          dsimp only
+          cases hk : (elems elemStatic d k).run ba (ho + n) to E with
+          | none => rfl
+          | some r => simp only
+
+theorem elemsStatic_eq {t : Ty} {d : ByteArray → Nat → Option (ValBA t × Nat)}
+    (he : elemStatic d = decodeElemBAVal t) :
+    ∀ k, elemsStatic d k = decodeElemsBAVal t k := by
+  intro k
+  rw [elemsStatic_eq_elems]
+  exact elems_eq he k
+
+/-- A `GetBA` wrapper around `decodeStaticElems` with a direct (pair-free)
+element reader: the fused static-element loop. -/
+def readerGetBA {t : Ty} (read : ByteArray → Nat → Option (ValBA t)) (k : Nat) :
+    GetBA ({ vs : List (ValBA t) // vs.length = k }) :=
+  ⟨fun ba ho to E =>
+    match decodeStaticElems read ba k ho with
+    | some vs => some ⟨vs, ho + 32 * k, to, E⟩
+    | none => none⟩
+
+theorem readerGetBA_eq {t : Ty} {read : ByteArray → Nat → Option (ValBA t)}
+    (hstep : ∀ (ba : ByteArray) (ho to E : Nat), (decodeElemBAVal t).run ba ho to E =
+      match read ba ho with
+      | some v => some ⟨v, ho + 32, to, E⟩
+      | none => none)
+    (k : Nat) : readerGetBA read k = decodeElemsBAVal t k := by
+  apply getBA_ext
+  funext ba ho to E
+  rw [decodeStaticElems_run read hstep ba k ho to E]
+  rfl
+
+theorem readerGetBA_uint_wide (m : Width) (hm : 256 ≤ m.bits) (k : Nat) :
+    readerGetBA (readUintBAWide m hm) k = decodeElemsBAVal (.uint m) k := by
+  apply readerGetBA_eq (t := .uint m) (read := readUintBAWide m hm) ?_ k
+  intro ba ho to E
+  rw [elemBAVal_uint_wide_run m hm ba ho to E]
+  cases h : readUintBAWide m hm ba ho <;> rfl
+
+theorem readerGetBA_uint_narrow (m : Width) (hn : ¬ 256 ≤ m.bits) (k : Nat) :
+    readerGetBA (readUintBANarrow m) k = decodeElemsBAVal (.uint m) k := by
+  apply readerGetBA_eq (t := .uint m) (read := readUintBANarrow m) ?_ k
+  intro ba ho to E
+  rw [elemBAVal_uint_narrow_run m hn ba ho to E]
+  cases h : readUintBANarrow m ba ho <;> rfl
+
+theorem readerGetBA_int (m : Width) (k : Nat) :
+    readerGetBA (readIntBA m) k = decodeElemsBAVal (.int m) k := by
+  apply readerGetBA_eq (t := .int m) (read := readIntBA m) ?_ k
+  intro ba ho to E
+  rw [elemBAVal_int_run m ba ho to E]
+  cases h : readIntBA m ba ho <;> rfl
+
+theorem readerGetBA_bool (k : Nat) :
+    readerGetBA readBoolBA k = decodeElemsBAVal .bool k := by
+  apply readerGetBA_eq (t := .bool) (read := readBoolBA) ?_ k
+  intro ba ho to E
+  rw [elemBAVal_bool_run ba ho to E]
+  cases h : readBoolBA ba ho <;> rfl
+
+theorem readerGetBA_address (k : Nat) :
+    readerGetBA readAddressBA k = decodeElemsBAVal .address k := by
+  apply readerGetBA_eq (t := .address) (read := readAddressBA) ?_ k
+  intro ba ho to E
+  rw [elemBAVal_address_run ba ho to E]
+  cases h : readAddressBA ba ho <;> rfl
+
+theorem readerGetBA_bytesN (m : Width) (k : Nat) :
+    readerGetBA (readBytesNBA m) k = decodeElemsBAVal (.bytesN m) k := by
+  apply readerGetBA_eq (t := .bytesN m) (read := readBytesNBA m) ?_ k
+  intro ba ho to E
+  rw [elemBAVal_bytesN_run m ba ho to E]
+  cases h : readBytesNBA m ba ho <;> rfl
 
 /-! ## the compound clauses
 

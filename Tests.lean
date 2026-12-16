@@ -1026,7 +1026,7 @@ abi_codec allTys "(uint8, int64, bool, address, bytes4, bytes, string, (bool, by
 example (v : ValBA allTys.ty) : allTys.encode v = encode allTys.ty v := allTys.encode_eq v
 
 def allTysVal : ValBA allTys.ty :=
-  (⟨7, by decide⟩, ⟨-9, by decide⟩, false,
+  (⟨7, by decide⟩, ValBA.intMk (-9) (by decide), false,
     ⟨((List.replicate 18 (0 : UInt8) ++ [0xbe, 0xef] : List UInt8)).toByteArray, by decide⟩,
     ⟨⟨#[1, 2, 3, 4]⟩, by decide⟩, ⟨⟨#[9, 9]⟩, by decide⟩, ⟨"hi", by native_decide⟩,
     ⟨[(true, ⟨⟨#[1]⟩, by decide⟩, ()), (false, ⟨⟨#[]⟩, by decide⟩, ())], by decide⟩,
@@ -1225,7 +1225,9 @@ example : streamsLikeBuilder (.array .address)
      by decide⟩ := by native_decide
 
 example : streamsLikeBuilder (.array (.int 8))
-    ⟨[⟨-1, by decide⟩, ⟨-1000, by decide⟩, ⟨5, by decide⟩], by decide⟩ := by native_decide
+    ⟨[ValBA.intMk (m := 8) (-1) (by decide),
+      ValBA.intMk (m := 8) (-1000) (by decide),
+      ValBA.intMk (m := 8) (5) (by decide)], by decide⟩ := by native_decide
 
 /-- A static array nested in a dynamic value is sized through the size tree,
 by `vs.length * staticSize t` — which a one-element array cannot tell from a
@@ -1323,13 +1325,19 @@ example : strictLikeSpec (.array .bytes)
     ⟨[⟨⟨#[1, 2, 3]⟩, by decide⟩, ⟨⟨Array.replicate 32 7⟩, by decide⟩], by decide⟩ := by
   native_decide
 
-/-- Trailing garbage: rejected by the exact-consumption check. -/
-example : (decodeStrict (.uint 32) ((encode (.uint 32) ⟨7, by decide⟩).push 0)).isNone := by
+/-- Trailing garbage: rejected by the exact-consumption check.
+
+Built through the list — a closed `encode` result is floated to a top-level
+constant, and `push`ing onto one is a non-linear use of a marked array (a
+silent copy, or a panic under `LEAN_ABORT_ON_NONLINEAR`). -/
+example : (decodeStrict (.uint 32)
+    (List.toByteArray ((encode (.uint 32) ⟨7, by decide⟩).data.toList ++ [0]))).isNone := by
   native_decide
 
 example :
     (decodeStrict (.array (.uint 32))
-      (((encode (.array (.uint 32)) ⟨[⟨7, by decide⟩], by decide⟩).push 0).push 0)).isNone := by
+      (List.toByteArray (((encode (.array (.uint 32)) ⟨[⟨7, by decide⟩], by decide⟩).data.toList
+        ++ [0, 0])))).isNone := by
   native_decide
 
 end EvmAbi

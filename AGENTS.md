@@ -64,6 +64,21 @@ in `namespace EvmAbi.Spec`).
 * The per-component step (`decodeElem`) stays a **bare run**
   (`⟨fun head tails E => …⟩`): the frontier check `o = E` needs the
   state, which `do`-notation cannot read.  The walkers use `do`-notation.
+* **An element array gets a fused walk, written once.**  The generic element
+  loop costs a `GetBA` bind, a `Result` and two `Option`s per element; a plain
+  recursion is worth ~2×.  Two walks cover every element type and both take
+  the reader as a `@[specialize]`d parameter, so a new element type costs a
+  `read*BA` (one `Option`, `@[inline]`) and one element-step `_run` lemma:
+  `decodeStaticElems` (one word per element, value only — `readBoolBA`,
+  `readBytesNBA`, `readAddressBA`, `readUintBA`; the fused clause is
+  `finishArray`) and `decodeDynElems` (three cursors through `elemAt`,
+  returning `GetBA.Result` directly so the run lemma is a plain option
+  equality; `decodeBytesBAVal` / `decodeStringBAVal`).  Their run lemmas take
+  the element-step equation as a hypothesis, and the clause is one case in
+  `decodeBAValFused` plus one line in `decodeBAValFast_eq_fused`
+  (`array_fused_eq`).  Do not split them back per type — a reader that is a
+  partial application loses the specialisation and the walk goes through
+  `lean_apply`, which measured 15–30% slower.
 * **Never walk the chunk tree for a size.**  `Part.headSize`/`tailSize`
   and `putHeads` read `Builder.size`, the cached count, because the
   head/tail layout asks for every tail's size while writing the offset
@@ -77,6 +92,13 @@ in `namespace EvmAbi.Spec`).
   `∅`-neutrality — state it of `toList` instead (see
   `encodeHeads_append` / `encodeTails_append`, which are proved by
   induction at the list level for exactly this reason).
+* **An accumulator is born in `emptyLinear`.**  It is a pre-sized
+  `ByteArray` marked with `ByteArray.markLinear`: unique once at birth, and
+  the runtime then writes in place without re-testing uniqueness.  Never hold
+  a second reference to `acc` across a write — not even reading `acc.size`
+  back for a check — because that silently turns every append into a full
+  copy.  `LEAN_ABORT_ON_NONLINEAR=1 lake test` (and the bench, in CI) panics
+  on such a use instead; ordinary runs copy silently.
 * **Windows are clamped.**  `windowList` and anything like it must clamp
   their end to `ba.size`: the length is a word off the wire, and
   `ByteArray.extract` sizes its copy from the range it is handed, so an
@@ -89,6 +111,11 @@ in `namespace EvmAbi.Spec`).
   `decode_array_pos` / `_big` / `_none` trio — the device
   `decode_bytes_pos` already uses — and work with the plain match that
   leaves.
+* **A bound with a runtime exponent is a loop.**  `2 ^ (m.bits - 1)` in a
+  decoder clause is 255 bignum multiplies *per element* (`decode int256[]` was
+  857 ns a word on it).  Guard the check with the width — `if 256 ≤ m.bits`
+  then the bound is vacuous — and keep the general branch for narrower widths.
+  `decodeBAValFast`'s `uint` clause and `decodeIntBAVal` / `intWordAt` show the shape.
 * **Never measure a cursor.**  `decode` returns the bytes it consumed
   (`Option (t.Val × Nat × List UInt8)`) and `decodeElem` advances the
   frontier by that count.  `List.length` on a cursor is `O(remaining)`,
@@ -152,6 +179,16 @@ in `namespace EvmAbi.Spec`).
   constant, and it is measurably worse: ~6% better on two words, 10× worse on
   eight (176 ns → 1717 ns).  `Builder.run` owns its accumulator uniquely and
   extends it in place; `e ++ w₁ ++ w₂ ++ …` does not, and copies per step.
+* **A word is written by advancing the size once, then storing.**  `push`
+  re-reads the size, re-checks the capacity and writes the size back, so a
+  32-byte word costs 32 of them (≈1.2 ns each) where `set` costs ≈0.3 ns:
+  `Chunks.growWord` advances by a zero word (`copySlice`), `Chunks.setBELimb` /
+  `Chunks.emitQuad` / `Chunks.emitSmallWord` / `Chunks.emitNegSmallWord` /
+  `Chunks.emitLargeWord` store
+  into it.  There is no 8-byte store in core, so 8 or 32 `set`s is the floor.
+  Read the offset off the *grown* buffer, never from `acc` after `growWord acc`
+  has consumed it — a second reference there copies the whole encoding, and
+  `LEAN_ABORT_ON_NONLINEAR=1` panics on it.
 * **A word is one `chunk` leaf, in both `putUint` branches.**  `word32Small`
   skips computing the 24 leading zero bytes of a small word, and the obvious
   spelling — `Builder.zeros 24 ++ Builder.chunk …`, reusing the `zeros` run —
