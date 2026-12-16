@@ -54,11 +54,10 @@ open Binary
 
 Everything below threads an accumulator exactly once — it is born here, filled
 by `push`/`copySlice`/`append`, and handed back once — but the compiler cannot
-prove that across the walkers, so every write re-tests uniqueness (`rc = 1`)
-and a borrowed use somewhere would silently copy instead of writing in place.
-`markLinear` makes the array unique once at birth and marks it, so the runtime
-takes the in-place path unconditionally afterwards; a non-linear use is a bug
-that `LEAN_ABORT_ON_NONLINEAR=1` turns into a panic instead of a silent copy.
+prove that across the walkers, so every write tests uniqueness (`rc = 1`) and
+a second reference somewhere would silently copy instead of writing in place.
+`markLinear` does not remove that test; it makes a failed one panic under
+`LEAN_ABORT_ON_NONLINEAR=1` instead of copying, so such a bug is caught.
 
 Logically it is a no-op (`ByteArray.markLinear_eq`), so no statement moves. -/
 @[inline] def emptyLinear (n : Nat) : ByteArray :=
@@ -122,13 +121,9 @@ pushes the limbs directly.)
 call.  Reading `acc.size` back for a check would silently make every chunk
 append a full copy again.
 
-That invariant is no longer the reader's to keep: every accumulator is born in
-`emptyLinear`, which marks it linear (`ByteArray.markLinear`), and the runtime
-then takes the in-place path without re-testing uniqueness.  A second
-reference would still be *sound* — the runtime copies — but it is exactly the
-10× regression of the direct-append experiment, so the bench and `lake test`
-run with `LEAN_ABORT_ON_NONLINEAR=1` in CI, where such a use panics instead of
-copying.  Measured: no row of the bench reaches the copy path. -/
+A second reference is still *sound* — the runtime copies — but it is the 10×
+regression of the direct-append experiment; `emptyLinear` is how CI catches
+one.  Measured: no row of the bench reaches the copy path. -/
 
 /-- Push a literal byte list onto the accumulator. -/
 def emitBytes (acc : ByteArray) : List UInt8 → ByteArray
@@ -179,8 +174,7 @@ theorem size_data_zeroBuf : zeroBuf.data.size = 32 := by
 
 `acc` is passed as `copySlice`'s `dest`, which is an owned argument, so it is
 extended in place while uniquely referenced; `acc.size` is read from a borrow
-and does not disturb that.  The accumulator is already marked linear by its
-creator (`emptyLinear`), so the runtime does not re-test that either. -/
+and does not disturb that. -/
 def pushZeros32 (acc : ByteArray) (n : Nat) : ByteArray :=
   zeroBuf.copySlice 0 acc acc.size n false
 

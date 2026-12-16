@@ -93,12 +93,11 @@ in `namespace EvmAbi.Spec`).
   `encodeHeads_append` / `encodeTails_append`, which are proved by
   induction at the list level for exactly this reason).
 * **An accumulator is born in `emptyLinear`.**  It is a pre-sized
-  `ByteArray` marked with `ByteArray.markLinear`: unique once at birth, and
-  the runtime then writes in place without re-testing uniqueness.  Never hold
-  a second reference to `acc` across a write — not even reading `acc.size`
-  back for a check — because that silently turns every append into a full
-  copy.  `LEAN_ABORT_ON_NONLINEAR=1 lake test` (and the bench, in CI) panics
-  on such a use instead; ordinary runs copy silently.
+  `ByteArray` marked with `ByteArray.markLinear`.  Never hold a second
+  reference to `acc` across a write — not even reading `acc.size` back for a
+  check — because that silently turns every append into a full copy.  The mark
+  does not skip the uniqueness test; it makes a failed one panic under
+  `LEAN_ABORT_ON_NONLINEAR=1` (set in CI) instead of copying.
 * **Windows are clamped.**  `windowList` and anything like it must clamp
   their end to `ba.size`: the length is a word off the wire, and
   `ByteArray.extract` sizes its copy from the range it is handed, so an
@@ -113,9 +112,8 @@ in `namespace EvmAbi.Spec`).
   leaves.
 * **A bound with a runtime exponent is a loop.**  `2 ^ (m.bits - 1)` in a
   decoder clause is 255 bignum multiplies *per element* (`decode int256[]` was
-  857 ns a word on it).  Guard the check with the width — `if 256 ≤ m.bits`
-  then the bound is vacuous — and keep the general branch for narrower widths.
-  `decodeBAValFast`'s `uint` clause and `decodeIntBAVal` / `intWordAt` show the shape.
+  857 ns a word on it).  Check the limbs instead: `uintFits` / `signedFits`
+  shift each `UInt64` past the width and build no `Nat`.
 * **Never measure a cursor.**  `decode` returns the bytes it consumed
   (`Option (t.Val × Nat × List UInt8)`) and `decodeElem` advances the
   frontier by that count.  `List.length` on a cursor is `O(remaining)`,
@@ -183,8 +181,7 @@ in `namespace EvmAbi.Spec`).
   re-reads the size, re-checks the capacity and writes the size back, so a
   32-byte word costs 32 of them (≈1.2 ns each) where `set` costs ≈0.3 ns:
   `Chunks.growWord` advances by a zero word (`copySlice`), `Chunks.setBELimb` /
-  `Chunks.emitQuad` / `Chunks.emitSmallWord` / `Chunks.emitNegSmallWord` /
-  `Chunks.emitLargeWord` store
+  `Chunks.emitQuad` / `Chunks.emitSmallWord` / `Chunks.emitLargeWord` store
   into it.  There is no 8-byte store in core, so 8 or 32 `set`s is the floor.
   Read the offset off the *grown* buffer, never from `acc` after `growWord acc`
   has consumed it — a second reference there copies the whole encoding, and

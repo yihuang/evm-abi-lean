@@ -508,8 +508,9 @@ lake build Tests   # compile the test module
 The benchmark is not in `defaultTargets`, so CI does not pay for it:
 
 ```bash
-lake build bench && ./.lake/build/bin/bench                  # exploratory, prose
-lake build bench-regress && ./.lake/build/bin/bench-regress  # keyed rows, ns/op
+lake build bench
+./.lake/build/bin/bench             # keyed rows (ns/op), then the exploratory sections
+./.lake/build/bin/bench --explore   # only the exploratory sections
 ```
 
 See [docs/performance.md](docs/performance.md) for what it measures and the

@@ -278,7 +278,9 @@ termination_by ts => sizeOf ts
 end
 
 /-- **Runtime ABI encoder**: the efficient path users run — `ValBA`
-values, `ByteArray` output, one builder pass. -/
+values, `ByteArray` output, one builder pass.  The result is marked linear
+(`emptyLinear`): reusing it non-linearly copies, or panics under
+`LEAN_ABORT_ON_NONLINEAR=1`. -/
 def encode (t : Ty) (v : ValBA t) : ByteArray := (putBA t v).run
 
 /-- The runtime encoder denotes the spec encoder of the same value. -/

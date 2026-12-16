@@ -21,8 +21,9 @@ families are one value family materialized two ways, like `encode` and
 `encodeByteArray`.
 
 `string` is identical in both families (`String` is already a packed byte
-buffer at runtime), and the numeric ones are identical too — only the
-payload-carrying clauses differ.
+buffer at runtime).  A number is a `UInt256` word where `Ty.Val` has a `Nat`
+or an `Int` — an `int` in two's complement, which `ValBA.intMk` builds from an
+`Int`.
 
 `@[reducible]` for the same reason as `Val`: the dependent match in the
 decoder must see through the type index.

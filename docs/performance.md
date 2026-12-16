@@ -208,8 +208,7 @@ re-reads the size, re-checks the capacity and writes the size back. Measured:
 
 So: `growWord` advances the size once (one `copySlice` of a zero word) and
 `setBELimb` overwrites bytes with `set` — 24 zeros plus the low limb for a
-small word (`emitSmallWord`), 24 ones plus the low limb for a small negative
-one (`emitNegSmallWord`), four limbs for a wide one (`emitLargeWord`).
+small word (`emitSmallWord`), four limbs for a wide one (`emitLargeWord`).
 `bool` and the fused static-element arms no longer write a word where a
 constant one exists: `true`/`false` are two 32-byte constants (`acc ++ buf`,
 one `copySlice`), and `address[]` is fused like the other static-element arms
@@ -225,19 +224,10 @@ was the larger half.
 | `encode bytes-unaligned` 2000 | 101.2 µs | **81.0 µs** | 1.25× |
 | `encode string[]` 500 | 29.8 µs | **24.7 µs** | 1.20× |
 | `encode nest/50` | 9.4 µs | **8.6 µs** | 1.09× |
-| `encode int256[]` 1000 | 375 µs | **355 µs** | 1.05× |
-| `encode int256[]` 1000, value `-1` | 375 µs | **15.5 µs** | 23× |
 
-Two more things fell out of profiling that row:
-
-* `dynTailSize` and `emitPayload` computed `(32 - n % 32) % 32`, two `Nat`
-  modulos where one and a branch is the same number (a modulo is a runtime
-  call); that is the `bytes[]`/`string[]` part above.
-* A small negative `int256` used to go through `2^256 - m`: three shifts of a
-  256-bit `Nat` per word. Even done in the small type, `2^64 - m` measured
-  **~280 ns** — a `Nat` subtraction on a two-limb constant, 5× the whole
-  word. Negating in `UInt64` (`0 - UInt64.ofNat m`) is exact for `m ≤ 2^64`
-  and free.
+`dynTailSize` and `emitPayload` also computed `(32 - n % 32) % 32`, two `Nat`
+modulos where one and a branch is the same number (a modulo is a runtime
+call); that is part of the `bytes[]`/`string[]` rows.
 
 `uint256[]` and `bytes32[]` are unchanged — the first already paid one
 `copySlice` plus 32 stores, the second is a single `copySlice`.
@@ -281,27 +271,27 @@ builds an `Option` the walk then matches — a `readUintBA` that went through
 `wordAtBA` and `Option.map` cost 15% a word; the same shape without the extra
 `some` is level with the hand-written per-type walk it replaced.
 
-### One bound that cost more than the decode
+### An `int` is a word
 
 `decode int256[]` measured **857 ns a word** against `decode uint256[]`'s 32,
-with the same reader behind them — so the gap was not the walk. Both clauses
-range-check the decoded value, `uint` against `2 ^ m.bits` and `int` against
-`2 ^ (m.bits - 1)`; `uint`'s is guarded by `if 256 ≤ m.bits then` (every word
-is in range at that width), `int`'s was not. So every `int256` element
-evaluated `2 ^ (bits - 1)` **at runtime**, on a width that is a value: 255
-bignum multiplies, 857 ns, all of it spent deciding a bound that is
-identically true at width 256.
+with the same reader behind them. The `int` clause range-checked each value
+against `2 ^ (m.bits - 1)` — 255 bignum multiplies, on a bound identically
+true at width 256 — and built an `Int`, a bignum, from every word; encoding
+went back through `2 ^ 256 - m`.
 
-`decodeIntBAVal` is the guarded reader: at `256 ≤ m.bits` it builds the value
-from `intWordAt`, which reads a word and carries its own two's-complement
-range (so no decoding equation is needed for the proof), and the `2 ^ (bits-1)`
-path is only reached below that width. `decode int256[]` 1000: 857 → 640 µs,
-`int256[]` of `-1`: 1083 → 791 µs. What is left is the `Int` itself — the
-value type is a bignum, so the word has to be assembled into one.
+`ValBA (.int m)` is now the two's-complement `UInt256` itself: the range check
+is `signedFits`, a shift per limb, writing one is `emitWord` as for `uint`,
+and the `Int` exists only in the denotation (`ValBA.toList`). Merge base
+against this branch, same machine:
 
-The same lesson as `Chunks.emitUintWord`: a `2 ^ k` with a **runtime** `k`
-is a loop, not a constant, and a bound check on one belongs behind a guard
-that skips it.
+| row | before | after | |
+|---|---|---|---|
+| `encode int256[]` 1000 | 418 µs | **14.9 µs** | 28× |
+| `encode int256[]` 1000, value `-1` | 573 µs | **14.9 µs** | 38× |
+| `decode int256[]` 1000 | 906 µs | **38.0 µs** | 24× |
+| `decode int256[]` 1000, value `-1` | 1212 µs | **38.8 µs** | 31× |
+
+A `2 ^ k` with a **runtime** `k` is a loop, not a constant: check the limbs.
 
 The decode mirror: the generic walk costs ~eight allocations per element,
 `decodeStaticElems` reads a `uint256[]` word with a bounds check, a `UInt256`
