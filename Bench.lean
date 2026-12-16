@@ -202,10 +202,15 @@ def encodeRow (o : Opts) (key : String) (t : Ty) (mk : Unit → ValBA t) : IO Un
     let v := mk ()
     o.emit key (fun _ => (encode t v).size)
 
-def decodeRow (o : Opts) (key : String) (t : Ty) (mk : Unit → ByteArray) : IO Unit := do
+/-- A decode row for any decoder: `decodeStrict t`, or a compiled one. -/
+def decodeRowWith {α : Type} (o : Opts) (key : String) (dec : ByteArray → Option α)
+    (mk : Unit → ByteArray) : IO Unit := do
   if o.wants key then
     let ba := mk ()
-    o.emit key (fun _ => if (decodeStrict t ba).isSome then ba.size else 0)
+    o.emit key (fun _ => if (dec ba).isSome then ba.size else 0)
+
+def decodeRow (o : Opts) (key : String) (t : Ty) (mk : Unit → ByteArray) : IO Unit :=
+  decodeRowWith o key (decodeStrict t) mk
 
 /-- A `bytes[]` encode row.  256 pads by nothing, 100 by 28 per element. -/
 def bytesArrayEncode (o : Opts) (key : String) (payload : Nat) (hp : payload < 2 ^ 64)
@@ -631,6 +636,12 @@ def regressionRows (o : Opts) : IO Unit := do
   -- element).
   staticArrayRows o "encode/address-array/500" "decode/address-array/500"
     .address wideAddress 500 (by decide)
+
+  -- compiled decoders: their element loop is specialised at the `abi_codec` site
+  decodeRowWith o "decode/compiled-uint256-array/2000" wordArray.decodeStrict
+    fun _ => wordArray.encode (wordArrayVal 2000 (by decide))
+  decodeRowWith o "decode/compiled-bool-array/2000" flagArray.decodeStrict
+    fun _ => flagArray.encode (flagArrayVal 2000 (by decide))
 
   -- the general paths: static through `emitVal`, dynamic through `emitAnyRun`
   encodeRow o "encode/static-tuple" staticTy fun _ => staticVal

@@ -262,8 +262,9 @@ theorem elemsStatic_eq {t : Ty} {d : ByteArray → Nat → Option (ValBA t × Na
   exact elems_eq he k
 
 /-- A `GetBA` wrapper around `decodeStaticElems` with a direct (pair-free)
-element reader: the fused static-element loop. -/
-def readerGetBA {t : Ty} (read : ByteArray → Nat → Option (ValBA t)) (k : Nat) :
+element reader: the fused static-element loop.  `@[inline]`: `read` is a
+parameter, so the loop can only be specialised where the emitter supplies it. -/
+@[inline] def readerGetBA {t : Ty} (read : ByteArray → Nat → Option (ValBA t)) (k : Nat) :
     GetBA ({ vs : List (ValBA t) // vs.length = k }) :=
   ⟨fun ba ho to E =>
     match decodeStaticElems read ba k ho with
