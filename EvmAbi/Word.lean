@@ -1,6 +1,5 @@
 import Binary.UInt256
 import EvmAbi.Bytes
-import EvmAbi.SignedWord
 import EvmAbi.Ty
 
 /-!

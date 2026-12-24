@@ -1,11 +1,11 @@
-{"version": "1.2.0",
+{"version": "1.3.0",
  "packagesDir": ".lake/packages",
  "packages":
  [{"url": "https://github.com/yihuang/lean-binary.git",
    "type": "git",
    "subDir": null,
    "scope": "",
-   "rev": "dbff90ac79fc5f81562cfe66357a6898edcbb909",
+   "rev": "0bb2cf8050c3b62495893bf76e989288f972e249",
    "name": "binary",
    "manifestFile": "lake-manifest.json",
    "inputRev": "main",

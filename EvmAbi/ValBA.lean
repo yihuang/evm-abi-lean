@@ -1,5 +1,5 @@
 import EvmAbi.Ty
-import EvmAbi.SignedWord
+import Binary.UInt256
 
 /-!
 # EvmAbi.ValBA
