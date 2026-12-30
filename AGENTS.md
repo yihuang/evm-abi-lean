@@ -184,9 +184,10 @@ in `namespace EvmAbi.Spec`).
 * **A word is written by advancing the size once, then storing.**  `push`
   re-reads the size, re-checks the capacity and writes the size back, so a
   32-byte word costs 32 of them (≈1.2 ns each) where `set` costs ≈0.3 ns:
-  `Chunks.growWord` advances by a zero word (`copySlice`), `Chunks.setBELimb` /
-  `Chunks.emitQuad` / `Chunks.emitSmallWord` / `Chunks.emitLargeWord` store
-  into it.  There is no 8-byte store in core, so 8 or 32 `set`s is the floor.
+  `Chunks.growWord` advances by a zero word (`copySlice`) and
+  `Chunks.setBELimb` stores into it — `Chunks.emitSmallWord` for a word that
+  fits one limb; a wide one is lean-binary's `UInt256.pushBE`, the same shape
+  with `uset`s.  There is no 8-byte store in core, so 8 or 32 stores is the floor.
   Read the offset off the *grown* buffer, never from `acc` after `growWord acc`
   has consumed it — a second reference there copies the whole encoding, and
   `LEAN_ABORT_ON_NONLINEAR=1` panics on it.

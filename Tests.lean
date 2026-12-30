@@ -1252,8 +1252,7 @@ private def streamsLikeBuilder (t : Ty) (v : ValBA t) : Bool :=
   encode t v == Spec.encodeByteArray t (ValBA.toList t v)
 
 /-- `bool[]` and `address[]` no longer build a `UInt256`; a negative `int[]`
-has a two's complement just under `2 ^ 256`, so it takes `emitUintWord`'s
-fallback. -/
+is a word with every limb set, so it takes `emitWord`'s wide branch. -/
 example : streamsLikeBuilder (.array .bool) ⟨[true, false, true, true], by decide⟩ := by
   native_decide
 
@@ -1380,9 +1379,9 @@ example :
 
 /-! ## the fused walks at depth
 
-The same check as above, the strict decoder against the specification, for
-arrays that are not the whole value, which reach the fused walks through the
-walker's array clauses. -/
+The same checks as above — the encoder against the builder, the strict decoder
+against the specification — for arrays that are not the whole value, which
+reach the fused loops through the walkers' array clauses. -/
 
 /-- One value through every route: a payload run and a word run as call
 arguments, an array of arrays, an array of structs with a dynamic field, and
@@ -1403,6 +1402,8 @@ private def depthVal : ValBA depthTy :=
    ⟨[⟨⟨#[9]⟩, by decide⟩, ⟨⟨#[]⟩, by decide⟩], by decide⟩,
    ⟨[true, false, true], by decide⟩,
    ())
+
+example : streamsLikeBuilder depthTy depthVal := by native_decide
 
 /-- The strict runtime decoder against the specification, compared through
 what each decoded value encodes back to: `encode` is injective, so this is

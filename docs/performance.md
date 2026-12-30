@@ -199,7 +199,8 @@ re-reads the size, re-checks the capacity and writes the size back. Measured:
 
 So: `growWord` advances the size once (one `copySlice` of a zero word) and
 `setBELimb` overwrites bytes with `set` — 24 zeros plus the low limb for a
-small word (`emitSmallWord`), four limbs for a wide one (`emitLargeWord`).
+small word (`emitSmallWord`), four limbs for a wide one (`UInt256.pushBE`,
+lean-binary's writer of the same shape).
 `bool` and the fused static-element arms no longer write a word where a
 constant one exists: `true`/`false` are two 32-byte constants (`acc ++ buf`,
 one `copySlice`), and `address[]` is fused like the other static-element arms
@@ -253,14 +254,17 @@ the value, so the copy is the work.
 The reader must not build an `Option` the walk then matches: a `uint` reader
 that went through `wordAtBA` and `Option.map` cost 15% a word.
 
-The walk is picked inside the walker's array clauses (`runElems`), so it applies
-to an array at any depth. It used to be picked from the *top-level* type, which
+The walk is picked inside the walkers — `runElems` in the decoder's array
+clauses, `emitVals` and `emitDynRun` in the encoder's — so it applies to an
+array at any depth. It used to be picked from the *top-level* type, which
 fused `uint256[]` and not `(uint256[])`, the shape of every call's arguments:
 
 | | `T[]` | `(T[])` then | `(T[])` now |
 |---|---|---|---|
 | `decode uint256[]` 1000 | 24.9 µs | 68.6 µs | **25.1 µs** |
 | `decode bytes[]` 500 | 32.3 µs | 47.4 µs | **31.8 µs** |
+| `encode bytes32[]` 2000 | 11.2 µs | 20.4 µs | **10.8 µs** |
+| `encode bytes[]` 500 | 15.4 µs | 26.7 µs | **15.0 µs** |
 
 ### A walker takes its cursors as arguments
 
@@ -344,6 +348,18 @@ reasoned about.
   lean-binary's `pushBEFast` does take that route for *writes*, behind
   `acc.size + 32 < noWrapLimit` with the `Nat` path as the fallback; the same
   guard on the read side is untried.
+* **An element count on the size-tree node** (a third field on `SizeT`): +4.6%
+  instructions on `encode nest/200`. A two-field node is the size of a list
+  cell and the writer reuses each one it consumes; with three the writers
+  borrow the tree instead and allocate a cons per tuple. The count comes off
+  the node's total; walking the list for it cost up to a fifth of `encode
+  bool[]`.
+* **`emitValsWith (emitPrim t)` as `emitVals`' per-type arms**: the compiler
+  merges them into one loop that switches on the type per element — `encode
+  bool[]` 2000, 10.6 → 12.3 µs. Each arm spells its step out.
+* **A call in `emitUintWord`'s cold branch**: not a tail call, so the hot branch
+  takes the stack frame too — +3.2% instructions on `encode bytes[]`. The
+  branch is its own definition, `emitWordOfNat`.
 
 * **`putUint` as a `word` leaf**, like `putWord`: `bytes[]` +5%, `bool[]`
   +37%. For a *small* word the chunk path was already cheap — one

@@ -81,16 +81,14 @@ theorem toList_putParts_tupleStatic {ts : List Ty} (ht : Ty.allStatic ts = true)
   grind [putParts, Builder.toList_append, toList_putHeads_tupleStatic,
     toList_putTails_tupleStatic]
 
-/-- Write one `uint` word from a `Nat`, without ever building a `UInt256`:
-`UInt256.ofNat` goes through `BitVec.ofNat 256`, which is bignum work even
-for `0`.  Below `2 ^ 64` — every array length and offset in practice — the
-24 leading zeros are one `copySlice` and the value one limb; above it, the
-four limbs come straight off the `Nat`'s shifts.  Both go through the
-positional writers (`emitSmallWord` / `emitLargeWord`): one growing
-`copySlice`, then `set`s, not `push`es. -/
+/-- Write one `uint` word from a `Nat`.  Below `2 ^ 64` — every length and
+offset a buffer can hold — no `UInt256` is built (`UInt256.ofNat` goes through
+`BitVec.ofNat 256`, bignum work even for `0`): the 24 leading zeros are one
+`copySlice` and the value one limb (`emitSmallWord`).  The other branch keeps
+the function total and its lemma hypothesis-free; no run reaches it. -/
 def emitUintWord (acc : ByteArray) (n : Nat) : ByteArray :=
   if n < 2 ^ 64 then Chunks.emitSmallWord acc (UInt64.ofNat n)
-  else Chunks.emitLargeWord acc n
+  else Chunks.emitWordOfNat acc n
 
 theorem data_toList_emitUintWord (acc : ByteArray) (n : Nat) :
     (emitUintWord acc n).data.toList = acc.data.toList ++ encodeUint n := by
@@ -102,7 +100,7 @@ theorem data_toList_emitUintWord (acc : ByteArray) (n : Nat) :
         encodeBEU_pad (show n < 256 ^ 8 by omega) 24,
         UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show n < 2 ^ 64 by omega),
         List.append_assoc]
-  · next _ => rw [Chunks.data_toList_emitLargeWord, encodeUint_eq]
+  · next _ => rw [Chunks.data_toList_emitWordOfNat]; rfl
 
 /- A size measure for `Ty`/`List Ty` that is cheap to evaluate and keeps
 a `tuple` type strictly larger than the corresponding cons-list, which is
@@ -157,11 +155,19 @@ def emitPrim (t : Ty) (acc : ByteArray) (v : ValBA t) : ByteArray :=
       if bs.size == 32 then acc ++ bs else Chunks.pushZeros32 (acc ++ bs) (32 - bs.size)
   | _, _ => acc
 
+/-- One structural loop over elements, with the per-element step supplied as a
+function parameter.  `@[specialize]` compiles a copy per concrete step, so the
+body of a primitive's loop has no `Ty` scrutinee. -/
+@[specialize] def emitValsWith {t : Ty} (write : ByteArray → ValBA t → ByteArray)
+    (acc : ByteArray) : List (ValBA t) → ByteArray
+  | [] => acc
+  | v :: vs => emitValsWith write (write acc v) vs
+
 mutual
 /-- Write one static value straight into the accumulator: primitives through
 `emitPrim`, static compounds by concatenation.  Dynamic types return `acc`
-untouched — `data_toList_emitVal` is guarded by `isStatic`, and the fused arm
-never reaches them. -/
+untouched — `data_toList_emitVal` is guarded by `isStatic`, and every caller
+tests it first. -/
 def emitVal (acc : ByteArray) : (t : Ty) → ValBA t → ByteArray
   | .uint m, v => emitPrim (.uint m) acc v
   | .int m, v => emitPrim (.int m) acc v
@@ -175,11 +181,27 @@ def emitVal (acc : ByteArray) : (t : Ty) → ValBA t → ByteArray
   | .array _, _ => acc
 termination_by t _ => (tyMeasure t, 0)
 
-/-- `emitVal` each element in order. -/
-def emitVals (acc : ByteArray) (t : Ty) : List (ValBA t) → ByteArray
-  | [] => acc
-  | v :: vs => emitVals (emitVal acc t v) t vs
-termination_by vs => (tyMeasure t, 1 + vs.length)
+/-- `emitVal` each element in order, with the element type matched once per
+run rather than once per element: each arm fixes the step, so a primitive's
+loop has no `Ty` scrutinee and no reference-count traffic.  Every array clause
+— `emitVal`'s and `emitAny`'s — comes through here, so the loop is fused at
+any depth.
+
+Each step is spelled out (`fun a v => emitPrim … a v`): as bare partial
+applications the arms differ only in a constructor, and the compiler merges
+them into one loop that switches on the type per element. -/
+def emitVals (acc : ByteArray) : (t : Ty) → List (ValBA t) → ByteArray
+  | .uint m, vs => emitValsWith (fun a v => emitPrim (.uint m) a v) acc vs
+  | .int m, vs => emitValsWith (fun a v => emitPrim (.int m) a v) acc vs
+  | .bool, vs => emitValsWith (fun a v => emitPrim .bool a v) acc vs
+  | .address, vs => emitValsWith (fun a v => emitPrim .address a v) acc vs
+  | .bytesN m, vs => emitValsWith (fun a v => emitPrim (.bytesN m) a v) acc vs
+  | .fixedArray t n h, vs => emitValsWith (fun a v => emitVal a (.fixedArray t n h) v) acc vs
+  | .tuple head tail, vs => emitValsWith (fun a v => emitVal a (.tuple head tail) v) acc vs
+  | .bytes, _ => acc
+  | .string, _ => acc
+  | .array _, _ => acc
+termination_by t _ => (tyMeasure t, 1)
 
 /-- `emitVal` each component in order. -/
 def emitTupleVals (acc : ByteArray) : (ts : List Ty) → TupleValBA ts → ByteArray
@@ -188,35 +210,33 @@ def emitTupleVals (acc : ByteArray) : (ts : List Ty) → TupleValBA ts → ByteA
 termination_by ts _ => (tyListMeasure ts, 1)
 end
 
-/-- One structural loop over elements, with the per-element step supplied as a
-function parameter.  `@[specialize]` inlines a concrete step at each call site,
-so this is the shared body of every fused element loop. -/
-@[specialize] def emitValsWith {t : Ty} (write : ByteArray → ValBA t → ByteArray)
-    (acc : ByteArray) : List (ValBA t) → ByteArray
-  | [] => acc
-  | v :: vs => emitValsWith write (write acc v) vs
+/-- A loop whose step leaves the buffer alone leaves the buffer alone. -/
+private theorem emitValsWith_id {t : Ty} {write : ByteArray → ValBA t → ByteArray}
+    (h : ∀ acc v, write acc v = acc) :
+    ∀ (acc : ByteArray) (vs : List (ValBA t)), emitValsWith write acc vs = acc
+  | _, [] => rfl
+  | acc, v :: vs => by rw [emitValsWith, h, emitValsWith_id h]
 
-/-! ### fused element loops
+/-- **`emitVals` is `emitVal` on each element**, at every element type: the
+match it hoists out of the loop is the one `emitVal` makes. -/
+theorem emitVals_eq_with : ∀ (t : Ty) (acc : ByteArray) (vs : List (ValBA t)),
+    emitVals acc t vs = emitValsWith (fun a v => emitVal a t v) acc vs
+  | .uint _, _, _ | .int _, _, _ | .bool, _, _ | .address, _, _ | .bytesN _, _, _ => by
+      simp only [emitVals, emitVal]
+  | .fixedArray _ _ _, _, _ | .tuple _ _, _, _ => by rw [emitVals]
+  | .bytes, acc, vs | .string, acc, vs | .array _, acc, vs => by
+      rw [emitVals, emitValsWith_id (fun a v => by rw [emitVal]) acc vs]
 
-`emitVals` matches on the element `Ty` once per element, and that match compiles
-to fourteen `lean_dec` inside `emitVal`.  An array of static elements pays it per
-element.  `emitValsWith` fixes the per-element step at the call site instead, so
-the loop's body has no `Ty` scrutinee and compiles to no reference-count traffic
-at all. -/
-
-/-- `emitVals` is the generic specialized loop at any per-element step that is
-`emitVal` at the fixed type. -/
-theorem emitVals_eq_with {t : Ty} {write : ByteArray → ValBA t → ByteArray}
-    (hwrite : ∀ acc v, write acc v = emitVal acc t v) :
+/-- A loop of steps that each append their element's encoding appends them all. -/
+private theorem data_toList_emitValsWith {t : Ty} {write : ByteArray → ValBA t → ByteArray}
+    (hw : ∀ acc v, (write acc v).data.toList = acc.data.toList ++ (putBA t v).toList) :
     ∀ (acc : ByteArray) (vs : List (ValBA t)),
-      emitVals acc t vs = emitValsWith write acc vs
-  | _, [] => by rw [emitVals, emitValsWith]
-  | _, v :: _ => by rw [emitVals, emitValsWith, hwrite, emitVals_eq_with hwrite]
-
-/-- An `n`-element static-element array's length word, in a buffer sized for the
-whole encoding: that word plus `n` element slots. -/
-def staticElemsHead (n : Nat) : ByteArray :=
-  emitUintWord (emptyLinear (32 + 32 * n)) n
+      (emitValsWith write acc vs).data.toList
+        = acc.data.toList ++ (vs.map fun v => (putBA t v).toList).flatten
+  | _, [] => by simp [emitValsWith]
+  | acc, v :: vs => by
+      rw [emitValsWith, data_toList_emitValsWith hw, hw]
+      simp [List.append_assoc]
 
 mutual
 theorem data_toList_emitVal :
@@ -261,15 +281,13 @@ theorem data_toList_emitVal :
   | .array _, ht, _, _ => Bool.noConfusion ht
 termination_by t => (tyMeasure t, 0)
 
-theorem data_toList_emitVals {t : Ty} (ht : t.isStatic = true) (acc : ByteArray) :
-    ∀ (vs : List (ValBA t)),
-      (emitVals acc t vs).data.toList
-        = acc.data.toList ++ (vs.map fun v => (putBA t v).toList).flatten
-  | [] => by simp [emitVals]
-  | v :: vs => by
-      grind [emitVals, data_toList_emitVals ht (emitVal acc t v) vs,
-        data_toList_emitVal ht acc v, List.flatten_cons, List.append_assoc]
-termination_by vs => (tyMeasure t, 1 + vs.length)
+theorem data_toList_emitVals {t : Ty} (ht : t.isStatic = true) (acc : ByteArray)
+    (vs : List (ValBA t)) :
+    (emitVals acc t vs).data.toList
+      = acc.data.toList ++ (vs.map fun v => (putBA t v).toList).flatten := by
+  rw [emitVals_eq_with]
+  exact data_toList_emitValsWith (fun a v => data_toList_emitVal ht a v) acc vs
+termination_by (tyMeasure t, 1)
 
 theorem data_toList_emitTupleVals :
     ∀ {ts : List Ty}, Ty.allStatic ts = true → ∀ (acc : ByteArray) (vs : TupleValBA ts),
@@ -287,10 +305,11 @@ end
 
 A `bytes` or `string` tail is its payload's length word plus padding, so its
 size is one `O(1)` read off the payload — no recursion, and the offsets are
-a running sum.  These arrays therefore need no size tree: the length word,
-every offset word and every tail stream in one forward pass.  The walkers
-take the payload projection, so `string` measures by `utf8ByteSize` and
-materializes `toUTF8` only in the tail. -/
+a running sum.  A run of them therefore needs no children in the size tree:
+its offset words and then its tails stream in one forward pass (`emitDynRun`),
+wherever the run sits in the value.  The walkers take the payload projection,
+so `string` measures by `utf8ByteSize` and materializes `toUTF8` only in the
+tail. -/
 
 /-- The tail a dynamic payload of `n` bytes occupies: its length word plus
 the padded payload.  Written with one `%` and a branch rather than
@@ -449,19 +468,16 @@ private theorem size_putBytesNBA (bs : ByteArray) :
 
 /-! ### static sizes
 
-A static value's size is fixed by its type, so the static arm sizes its
-buffer from `staticSize` and skips the size pass, and the size tree sizes a
-static array from its length alone.  It is `Ty.headSize` except at `bytesN m`
-with `m > 32`, where the payload is `m` bytes rather than one word — using
-`headSize` there would under-allocate. -/
+A static value's size is fixed by its type, so a static value sizes its buffer
+from `staticSize` and skips the size pass, and the size tree sizes a static
+array from its length alone. -/
 
 mutual
 /-- Encoded bytes of a static type, from the type alone. -/
 def staticSize : Ty → Nat
   | .fixedArray t n _ => n * staticSize t
   | .tuple head tail => staticSize head + staticSizeSum tail
-  -- `bytesN` is its payload plus right padding to the word, i.e. 32 for every
-  -- legal width; saying so keeps the fused array arms' proof arithmetic-free
+  -- `bytesN` is its payload plus right padding to the word: 32 at every width
   | .uint _ | .int _ | .bool | .address | .bytesN _
   | .bytes | .string | .array _ => 32
 termination_by t => sizeOf t
@@ -482,7 +498,11 @@ writer reads each offset off the tree in `O(1)`. -/
 
 /-- One node per dynamic subvalue: its total encoded size, and its
 children's trees.  Static subtrees carry no children — nothing below them
-is offset-addressed. -/
+is offset-addressed — and neither does a run of `bytes`/`string` elements,
+which the writer streams with a running offset.
+
+Two fields on purpose: a node is then the size of a list cell, and the writer
+reuses each one it consumes. -/
 structure SizeT where
   /-- Total encoded bytes of this subvalue. -/
   total : Nat
@@ -500,6 +520,20 @@ def sumTuple : (ts : List Ty) → List SizeT → Nat
   | _ :: _, [] => 0
   | t :: ts, c :: cs => (if t.isStatic then c.total else 32 + c.total) + sumTuple ts cs
 
+/-- The node of a dynamic-element run that starts `base` bytes into its
+value: for `bytes`/`string` elements a running sum and no children, since the
+writer streams those (`emitDynRun`); a child per element otherwise.
+`@[inline]`, so the `Ty` match is resolved in `sizesOf`'s clause and the
+children are only built where they are used. -/
+@[inline] def dynRunSizes (t : Ty) (vs : List (ValBA t)) (base : Nat)
+    (generic : List (ValBA t) → List SizeT) : SizeT :=
+  match t, vs with
+  | .bytes, vs => .mk (vs.foldl (fun s u => s + 32 + dynTailSize u.val.size) base) []
+  | .string, vs => .mk (vs.foldl (fun s u => s + 32 + dynTailSize u.val.utf8ByteSize) base) []
+  | _, vs =>
+      let cs := generic vs
+      .mk (base + sumDyn cs) cs
+
 mutual
 /-- Every dynamic subvalue's size, in one bottom-up pass. -/
 def sizesOf : (t : Ty) → ValBA t → SizeT
@@ -512,14 +546,11 @@ def sizesOf : (t : Ty) → ValBA t → SizeT
   | .string, ⟨s, _⟩ => .mk (dynTailSize s.utf8ByteSize) []
   | .array t, ⟨vs, _⟩ =>
       if t.isStatic then .mk (32 + vs.length * staticSize t) []
-      else
-        let cs := sizesOfList t vs
-        .mk (32 + sumDyn cs) cs
-  | .fixedArray t _ _, ⟨vs, _⟩ =>
-      if t.isStatic then .mk (vs.length * staticSize t) []
-      else
-        let cs := sizesOfList t vs
-        .mk (sumDyn cs) cs
+      else dynRunSizes t vs 32 (sizesOfList t)
+  | .fixedArray t n _, ⟨vs, _⟩ =>
+      -- `n` is the list's length by the value's own proof, so nothing is walked
+      if t.isStatic then .mk (n * staticSize t) []
+      else dynRunSizes t vs 0 (sizesOfList t)
   | .tuple head tail, (v, vs) =>
       let cs := sizesOf head v :: sizesOfTuple tail vs
       .mk (sumTuple (head :: tail) cs) cs
@@ -535,6 +566,27 @@ def sizesOfTuple : (ts : List Ty) → TupleValBA ts → List SizeT
   | t :: ts, (v, vs) => sizesOf t v :: sizesOfTuple ts vs
 termination_by ts _ => (sizeOf ts, 0)
 end
+
+/-- A payload run's running sum is the per-element sum the tree would have
+carried as children. -/
+private theorem foldl_tails {t : Ty} {sizeF : ValBA t → Nat}
+    (h : ∀ v, (sizesOf t v).total = dynTailSize (sizeF v)) :
+    ∀ (vs : List (ValBA t)) (a : Nat),
+      vs.foldl (fun s u => s + 32 + dynTailSize (sizeF u)) a = a + sumDyn (sizesOfList t vs)
+  | [], a => by rw [sizesOfList]; rfl
+  | v :: vs, a => by
+      rw [List.foldl_cons, foldl_tails h vs, sizesOfList, sumDyn, h v]
+      omega
+
+/-- The run node's total, whichever way it was computed. -/
+private theorem total_dynRunSizes : ∀ (t : Ty) (vs : List (ValBA t)) (base : Nat),
+    (dynRunSizes t vs base (sizesOfList t)).total = base + sumDyn (sizesOfList t vs)
+  | .bytes, vs, base => foldl_tails (t := .bytes) (sizeF := fun u => u.val.size)
+      (fun ⟨_, _⟩ => by rw [sizesOf]) vs base
+  | .string, vs, base => foldl_tails (t := .string) (sizeF := fun u => u.val.utf8ByteSize)
+      (fun ⟨_, _⟩ => by rw [sizesOf]) vs base
+  | .uint _, _, _ | .int _, _, _ | .bool, _, _ | .address, _, _ | .bytesN _, _, _
+  | .array _, _, _ | .fixedArray _ _ _, _, _ | .tuple _ _, _, _ => rfl
 
 mutual
 /-- The tree's total is the byte count `putBA` runs to. -/
@@ -553,18 +605,14 @@ theorem total_sizesOf : ∀ (t : Ty) (v : ValBA t), (sizesOf t v).total = (putBA
       rw [sizesOf, putBA_array vs h, size_append, size_putUint]
       by_cases hst : t.isStatic
       · rw [ite_eq_left hst, size_parts_static hst vs]
-      · rw [ite_eq_right hst]
-        have hst' : t.isStatic = false := by simpa using hst
-        show 32 + sumDyn (sizesOfList t vs) = 32 + _
-        rw [size_parts_dyn t hst' vs]
+      · have hst' : t.isStatic = false := by simpa using hst
+        rw [ite_eq_right hst, total_dynRunSizes, size_parts_dyn t hst' vs]
   | .fixedArray t n hn, ⟨vs, h⟩ => by
       rw [sizesOf, putBA_fixedArray hn vs h]
       by_cases hst : t.isStatic
-      · rw [ite_eq_left hst, size_parts_static hst vs]
-      · rw [ite_eq_right hst]
-        have hst' : t.isStatic = false := by simpa using hst
-        show sumDyn (sizesOfList t vs) = _
-        rw [size_parts_dyn t hst' vs]
+      · rw [ite_eq_left hst, size_parts_static hst vs, h]
+      · have hst' : t.isStatic = false := by simpa using hst
+        rw [ite_eq_right hst, total_dynRunSizes, size_parts_dyn t hst' vs, Nat.zero_add]
   | .tuple head tail, (v, vs) => by
       rw [sizesOf, putBA_tuple v vs, size_parts_tuple (head :: tail) (v, vs)]
       simp [sizesOfTuple]
@@ -704,14 +752,13 @@ def emitAny (acc : ByteArray) : (t : Ty) → ValBA t → SizeT → ByteArray
   | .bytes, v, _ => emitPayload acc v.val
   | .string, v, _ => emitPayload acc v.val.toUTF8
   | .array t, v, st =>
-      if t.isStatic then emitVals (emitUintWord acc v.val.length) t v.val
-      else
-        emitAnyTails t
-          (emitOffsets (emitUintWord acc v.val.length) (32 * v.val.length) st.children)
-          v.val st.children
-  | .fixedArray t _ _, v, st =>
-      if t.isStatic then emitVals acc t v.val
-      else emitAnyTails t (emitOffsets acc (32 * v.val.length) st.children) v.val st.children
+      if t.isStatic then
+        -- the element count, off the node's total: the size pass has measured
+        -- the list, so it is not walked again
+        emitVals (emitUintWord acc ((st.total - 32) / staticSize t)) t v.val
+      else emitDynRun (emitUintWord acc v.val.length) t v.val (32 * v.val.length) st.children
+  | .fixedArray t n _, v, st =>
+      if t.isStatic then emitVals acc t v.val else emitDynRun acc t v.val (32 * n) st.children
   | .tuple head tail, (v, vs), st =>
       emitAnyTupleTails
         (emitTupleHeads acc (tupleBase (head :: tail) st.children) (head :: tail) (v, vs) st.children)
@@ -722,6 +769,19 @@ def emitAny (acc : ByteArray) : (t : Ty) → ValBA t → SizeT → ByteArray
   | .address, v, _ => emitVal acc .address v
   | .bytesN m, v, _ => emitVal acc (.bytesN m) v
 termination_by t _ _ => (tyMeasure t, 0)
+
+/-- Append a dynamic-element run whose head section is `base` bytes: a
+`bytes`/`string` run streams its offset words and then its tails; any other
+reads them off the children's trees. -/
+def emitDynRun (acc : ByteArray) : (t : Ty) → List (ValBA t) → Nat → List SizeT → ByteArray
+  | .bytes, vs, base, _ =>
+      emitDynTails (fun u : ValBA .bytes => u.val)
+        (emitDynHeads (fun u : ValBA .bytes => u.val.size) acc base vs) vs
+  | .string, vs, base, _ =>
+      emitDynTails (fun u : ValBA .string => u.val.toUTF8)
+        (emitDynHeads (fun u : ValBA .string => u.val.utf8ByteSize) acc base vs) vs
+  | t, vs, base, cs => emitAnyTails t (emitOffsets acc base cs) vs cs
+termination_by t vs _ _ => (tyMeasure t, 2 + vs.length)
 
 /-- Append the tails of a dynamic-element run. -/
 def emitAnyTails (t : Ty) (acc : ByteArray) : List (ValBA t) → List SizeT → ByteArray
@@ -786,6 +846,22 @@ private theorem tupleBase_eq : ∀ (ts : List Ty) (vs : TupleValBA ts),
         have hst' : t.isStatic = false := by simpa using hst
         grind [partOfBA, headSizes, Part.headSize]
 
+/-- Every type occupies at least a byte — a word, in fact — so a static run's
+total divides back into its element count. -/
+private theorem staticSize_pos : ∀ t : Ty, 0 < staticSize t
+  | .fixedArray t _ hn => by rw [staticSize]; exact Nat.mul_pos hn (staticSize_pos t)
+  | .tuple head _ => by rw [staticSize]; have := staticSize_pos head; omega
+  | .uint _ | .int _ | .bool | .address | .bytesN _ | .bytes | .string | .array _ => by
+      rw [staticSize]; decide
+
+/-- A static-element array node's total gives back the list's length. -/
+private theorem count_sizesOf_array {t : Ty} (hst : t.isStatic = true) (vs : List (ValBA t))
+    (h : vs.length < 2 ^ 64) :
+    ((sizesOf (.array t) ⟨vs, h⟩).total - 32) / staticSize t = vs.length := by
+  rw [sizesOf, ite_eq_left hst]
+  show (32 + vs.length * staticSize t - 32) / staticSize t = vs.length
+  rw [Nat.add_sub_cancel_left, Nat.mul_div_cancel _ (staticSize_pos t)]
+
 mutual
 theorem data_toList_emitAny : ∀ {t : Ty} (acc : ByteArray) (v : ValBA t),
     (emitAny acc t v (sizesOf t v)).data.toList = acc.data.toList ++ (putBA t v).toList
@@ -801,14 +877,12 @@ theorem data_toList_emitAny : ∀ {t : Ty} (acc : ByteArray) (v : ValBA t),
   | .array t, acc, ⟨vs, h⟩ => by
       rw [emitAny]
       by_cases hst : t.isStatic
-      · rw [ite_eq_left hst, data_toList_emitVals hst, data_toList_emitUintWord]
+      · rw [ite_eq_left hst, count_sizesOf_array hst vs h, data_toList_emitVals hst,
+          data_toList_emitUintWord]
         rw [putBA_array vs h, Builder.toList_append, toList_putUint, toList_putParts_static hst,
           List.append_assoc]
       · have hst' : t.isStatic = false := by simpa using hst
-        rw [ite_eq_right hst]
-        rw [show (sizesOf (.array t) ⟨vs, h⟩).children = sizesOfList t vs by
-            rw [sizesOf, ite_eq_right hst],
-          data_toList_emitAnyTails t hst', data_toList_emitOffsets t hst',
+        rw [ite_eq_right hst, sizesOf, ite_eq_right hst, data_toList_emitDynRun hst',
           data_toList_emitUintWord]
         rw [putBA_array vs h, Builder.toList_append, toList_putUint, putParts, Builder.toList_append,
           headSizes_dynamic hst']
@@ -819,12 +893,8 @@ theorem data_toList_emitAny : ∀ {t : Ty} (acc : ByteArray) (v : ValBA t),
       · rw [ite_eq_left hst, data_toList_emitVals hst]
         rw [putBA_fixedArray hn vs h, toList_putParts_static hst]
       · have hst' : t.isStatic = false := by simpa using hst
-        rw [ite_eq_right hst]
-        rw [show (sizesOf (.fixedArray t n hn) ⟨vs, h⟩).children = sizesOfList t vs by
-            rw [sizesOf, ite_eq_right hst],
-          data_toList_emitAnyTails t hst', data_toList_emitOffsets t hst']
-        rw [putBA_fixedArray hn vs h, putParts, Builder.toList_append, headSizes_dynamic hst']
-        simp only [List.append_assoc]
+        rw [ite_eq_right hst, sizesOf, ite_eq_right hst, data_toList_emitDynRun hst']
+        rw [putBA_fixedArray hn vs h, putParts, Builder.toList_append, headSizes_dynamic hst', h]
   | .tuple head tail, acc, (v, vs) => by
       rw [emitAny]
       rw [show (sizesOf (.tuple head tail) (v, vs)).children =
@@ -833,6 +903,25 @@ theorem data_toList_emitAny : ∀ {t : Ty} (acc : ByteArray) (v : ValBA t),
       rw [putBA_tuple v vs, putParts, Builder.toList_append]
       simp only [List.append_assoc]
 termination_by t _ _ => (tyMeasure t, 0)
+
+/-- A dynamic-element run lays out its heads and then its tails, streamed or
+tree-driven. -/
+private theorem data_toList_emitDynRun : ∀ {t : Ty}, t.isStatic = false →
+    ∀ (acc : ByteArray) (vs : List (ValBA t)) (base start : Nat),
+      (emitDynRun acc t vs base (dynRunSizes t vs start (sizesOfList t)).children).data.toList
+        = acc.data.toList ++ ((putHeads base (vs.map (partOfBA t))).toList
+            ++ (putTails (vs.map (partOfBA t))).toList)
+  | .bytes, _, acc, vs, base, _ => by
+      rw [emitDynRun, data_toList_emitDynTails rfl toList_putBA_bytes,
+        data_toList_emitDynHeads rfl size_putBA_bytes, List.append_assoc]
+  | .string, _, acc, vs, base, _ => by
+      rw [emitDynRun, data_toList_emitDynTails rfl toList_putBA_string,
+        data_toList_emitDynHeads rfl size_putBA_string, List.append_assoc]
+  | .array _, hst, acc, vs, base, _ | .fixedArray _ _ _, hst, acc, vs, base, _
+  | .tuple _ _, hst, acc, vs, base, _ => by
+      rw [emitDynRun, dynRunSizes, data_toList_emitAnyTails _ hst, data_toList_emitOffsets _ hst,
+        List.append_assoc] <;> nofun
+termination_by t _ _ vs _ _ => (tyMeasure t, 2 + vs.length)
 
 theorem data_toList_emitAnyTails :
     ∀ (t : Ty), t.isStatic = false → ∀ (acc : ByteArray) (vs : List (ValBA t)),
@@ -861,219 +950,18 @@ theorem data_toList_emitAnyTupleTails :
 termination_by ts _ _ => (tyListMeasure ts, 1)
 end
 
-/-- `encode` with the static, `bytes[]` and `string[]` arms fused and
-everything else through the size tree (the swap the compiler acts on; every
-theorem stays stated over `encode`). -/
+/-- `encode` as it runs (the swap the compiler acts on; every theorem stays
+stated over `encode`).  A static value's whole encoding is its head, so it
+streams through `emitVal` into a buffer sized from the type; anything else
+takes the size pass and then one write pass. -/
 def encodeFast (t : Ty) (v : ValBA t) : ByteArray :=
-  match t, v with
-  | .array .bytes, v =>
-      emitDynTails (fun u : ValBA .bytes => u.val)
-        (emitDynHeads (fun u : ValBA .bytes => u.val.size)
-          (emitUintWord
-            (emptyLinear
-              (v.val.foldl (fun s u => s + 32 + dynTailSize u.val.size) 32)) v.val.length)
-          (32 * v.val.length) v.val)
-        v.val
-  | .array .string, v =>
-      emitDynTails (fun u : ValBA .string => u.val.toUTF8)
-        (emitDynHeads (fun u : ValBA .string => u.val.utf8ByteSize)
-          (emitUintWord
-            (emptyLinear
-              (v.val.foldl (fun s u => s + 32 + dynTailSize u.val.utf8ByteSize) 32))
-            v.val.length)
-          (32 * v.val.length) v.val)
-        v.val
-  -- static elements: the total is known without a size tree, and the element
-  -- loop is fused so the per-element `Ty` match disappears
-  | .array (.uint m), v =>
-      emitValsWith (emitPrim (.uint m)) (staticElemsHead v.val.length) v.val
-  | .array (.int m), v =>
-      emitValsWith (emitPrim (.int m)) (staticElemsHead v.val.length) v.val
-  | .array .bool, v =>
-      emitValsWith (emitPrim .bool) (staticElemsHead v.val.length) v.val
-  | .array (.bytesN m), v =>
-      emitValsWith (emitPrim (.bytesN m)) (staticElemsHead v.val.length) v.val
-  | .array .address, v =>
-      emitValsWith (emitPrim .address) (staticElemsHead v.val.length) v.val
-  -- Fixed-size arrays: same fused element walk, no length word, and the
-  -- buffer size is `n * 32` from the type rather than a list walk.
-  | .fixedArray .bytes n _hn, v =>
-      emitDynTails (fun u : ValBA .bytes => u.val)
-        (emitDynHeads (fun u : ValBA .bytes => u.val.size)
-          (emptyLinear
-            (v.val.foldl (fun s u => s + 32 + dynTailSize u.val.size) 0))
-          (32 * n) v.val)
-        v.val
-  | .fixedArray .string n _hn, v =>
-      emitDynTails (fun u : ValBA .string => u.val.toUTF8)
-        (emitDynHeads (fun u : ValBA .string => u.val.utf8ByteSize)
-          (emptyLinear
-            (v.val.foldl (fun s u => s + 32 + dynTailSize u.val.utf8ByteSize) 0))
-          (32 * n) v.val)
-        v.val
-  | .fixedArray (.uint m) n _hn, v =>
-      emitValsWith (emitPrim (.uint m)) (emptyLinear (n * 32)) v.val
-  | .fixedArray (.int m) n _hn, v =>
-      emitValsWith (emitPrim (.int m)) (emptyLinear (n * 32)) v.val
-  | .fixedArray .bool n _hn, v =>
-      emitValsWith (emitPrim .bool) (emptyLinear (n * 32)) v.val
-  | .fixedArray (.bytesN m) n _hn, v =>
-      emitValsWith (emitPrim (.bytesN m)) (emptyLinear (n * 32)) v.val
-  | .fixedArray .address n _hn, v =>
-      emitValsWith (emitPrim .address) (emptyLinear (n * 32)) v.val
-  | t, v =>
-      if t.isStatic then emitVal (emptyLinear (staticSize t)) t v
-      else emitAnyRun t v
-
-/-- A static value's whole encoding is its head, so it streams through
-`emitVal` — a struct of words costs no `SizeT` per component. -/
-private theorem encode_static_arm {t : Ty} (v : ValBA t) (ht : t.isStatic = true) :
-    encode t v = emitVal (emptyLinear (staticSize t)) t v := by
-  apply ByteArray.data_inj
-  rw [← Array.toList_inj]
-  grind [encode, Builder.data_toList_run, data_toList_emitVal ht, data_toList_emptyLinear]
-
-/-- Any value at all: `encode` is the size pass plus the one write pass. -/
-private theorem encode_emitAny (t : Ty) (v : ValBA t) :
-    encode t v = emitAnyRun t v := by
-  apply ByteArray.data_inj
-  rw [← Array.toList_inj, encode, Builder.data_toList_run]
-  show _ = (emitAny (emptyLinear (sizesOf t v).total) t v
-    (sizesOf t v)).data.toList
-  rw [data_toList_emitAny, data_toList_emptyLinear, List.nil_append]
-
-/-- The catch-all arm, at any type. -/
-private theorem encode_nonarray_arm (t : Ty) (v : ValBA t) :
-    encode t v
-      = if t.isStatic then emitVal (emptyLinear (staticSize t)) t v
-        else emitAnyRun t v := by
-  by_cases ht : t.isStatic
-  · rw [ite_eq_left ht]
-    exact encode_static_arm v ht
-  · rw [ite_eq_right ht]
-    exact encode_emitAny t v
-
-/-- The streaming array arm, at either payload type. -/
-private theorem encode_dyn_array_arm {t : Ty} (hd : t.isStatic = false)
-    {sizeF : ValBA t → Nat} {payloadF : ValBA t → ByteArray}
-    (hsize : ∀ v : ValBA t, (putBA t v).size = dynTailSize (sizeF v))
-    (hput : ∀ v : ValBA t, (putBA t v).toList = encodeBytes (payloadF v).data.toList)
-    (vs : List (ValBA t)) (h : vs.length < 2 ^ 64) (cap : Nat) :
-    encode (.array t) ⟨vs, h⟩
-      = emitDynTails payloadF
-          (emitDynHeads sizeF (emitUintWord (emptyLinear cap) vs.length)
-            (32 * vs.length) vs) vs := by
-  apply ByteArray.data_inj
-  rw [← Array.toList_inj, encode, Builder.data_toList_run]
-  rw [putBA_array vs h, Builder.toList_append, toList_putUint, putParts, Builder.toList_append,
-    headSizes_dynamic hd, data_toList_emitDynTails hd hput,
-    data_toList_emitDynHeads hd hsize, data_toList_emitUintWord,
-    data_toList_emptyLinear, List.nil_append]
-  simp only [List.append_assoc]
-
-/-- A static-element array needs no size tree: its total is the length word plus
-`n` element slots, and the element run is `emitVals` at the element type. -/
-private theorem encode_static_elem_array {t : Ty} (hst : t.isStatic = true)
-    (v : ValBA (.array t)) :
-    encode (.array t) v
-      = emitVals (emitUintWord
-          (emptyLinear (32 + v.val.length * staticSize t)) v.val.length)
-          t v.val := by
-  obtain ⟨vs, hvs⟩ := v
-  rw [encode_nonarray_arm, ite_eq_right (by simp [Ty.isStatic]), emitAnyRun, sizesOf, ite_eq_left hst,
-    emitAny, ite_eq_left hst]
-
-/-- Each fused arm, given that the element type is static and occupies one
-word, and that its specialized step is `emitVal` there. -/
-private theorem encode_fused_arm {t : Ty} (write : ByteArray → ValBA t → ByteArray)
-    (hst : t.isStatic = true) (hsz : staticSize t = 32)
-    (hwrite : ∀ acc v, write acc v = emitVal acc t v) (v : ValBA (.array t)) :
-    encode (.array t) v
-      = emitValsWith write (staticElemsHead v.val.length) v.val := by
-  rw [encode_static_elem_array hst v]
-  exact (emitVals_eq_with hwrite _ _).trans
-    (by rw [hsz, staticElemsHead, Nat.mul_comm])
-
-/-- A fixed-size array of static elements: no length word, and its size is
-`n * staticSize t` from the type (so no `List.length` walk). -/
-private theorem encode_fixed_fused_arm {t : Ty} (write : ByteArray → ValBA t → ByteArray)
-    (hst : t.isStatic = true) (hsz : staticSize t = 32)
-    (hwrite : ∀ acc v, write acc v = emitVal acc t v)
-    (n : Nat) (hn : 0 < n) (v : ValBA (.fixedArray t n hn)) :
-    encode (.fixedArray t n hn) v
-      = emitValsWith write (emptyLinear (n * 32)) v.val := by
-  obtain ⟨vs, hvs⟩ := v
-  have hstf : Ty.isStatic (.fixedArray t n hn) = true := hst
-  rw [encode_nonarray_arm (.fixedArray t n hn) ⟨vs, hvs⟩, ite_eq_left hstf]
-  unfold emitVal
-  rw [show staticSize (.fixedArray t n hn) = n * staticSize t from by simp [staticSize]]
-  rw [hsz]
-  exact (emitVals_eq_with hwrite _ _)
-
-/-- A fixed-size array of dynamic elements streams its offsets and tails in
-one forward pass, just like `T[]` — with the first tail at `n * 32` instead of
-after a length word. -/
-private theorem encode_dyn_fixed_arm {t : Ty} (hd : t.isStatic = false)
-    {sizeF : ValBA t → Nat} {payloadF : ValBA t → ByteArray}
-    (hsize : ∀ v : ValBA t, (putBA t v).size = dynTailSize (sizeF v))
-    (hput : ∀ v : ValBA t, (putBA t v).toList = encodeBytes (payloadF v).data.toList)
-    {n : Nat} (hn : 0 < n) (vs : List (ValBA t)) (h : vs.length = n) (cap : Nat) :
-    encode (.fixedArray t n hn) ⟨vs, h⟩
-      = emitDynTails payloadF
-          (emitDynHeads sizeF (emptyLinear cap) (32 * n) vs) vs := by
-  apply ByteArray.data_inj
-  rw [← Array.toList_inj, encode, Builder.data_toList_run]
-  rw [putBA_fixedArray hn vs h, putParts, Builder.toList_append,
-    headSizes_dynamic hd vs, h, data_toList_emitDynTails hd hput,
-    data_toList_emitDynHeads hd hsize, data_toList_emptyLinear, List.nil_append]
+  if t.isStatic then emitVal (emptyLinear (staticSize t)) t v
+  else emitAnyRun t v
 
 @[csimp] theorem encode_eq_fast : @encode = @encodeFast := by
   funext t v
-  match t, v with
-  | .array .bytes, ⟨vs, h⟩ =>
-      exact encode_dyn_array_arm rfl size_putBA_bytes toList_putBA_bytes vs h _
-  | .array .string, ⟨vs, h⟩ =>
-      exact encode_dyn_array_arm rfl size_putBA_string toList_putBA_string vs h _
-  | .array (.uint m), v =>
-      exact encode_fused_arm (emitPrim (.uint m)) rfl (by simp [staticSize]) (by simp [emitVal]) v
-  | .array (.int m), v =>
-      exact encode_fused_arm (emitPrim (.int m)) rfl (by simp [staticSize]) (by simp [emitVal]) v
-  | .array .bool, v =>
-      exact encode_fused_arm (emitPrim .bool) rfl (by simp [staticSize]) (by simp [emitVal]) v
-  | .array (.bytesN m), v =>
-      exact encode_fused_arm (emitPrim (.bytesN m)) rfl (by simp [staticSize]) (by simp [emitVal]) v
-  | .array .address, v =>
-      exact encode_fused_arm (emitPrim .address) rfl (by simp [staticSize]) (by simp [emitVal]) v
-  | .fixedArray .bytes n hn, ⟨vs, h⟩ =>
-      simp only [encodeFast]
-      exact encode_dyn_fixed_arm rfl size_putBA_bytes toList_putBA_bytes hn vs h _
-  | .fixedArray .string n hn, ⟨vs, h⟩ =>
-      unfold encodeFast
-      exact encode_dyn_fixed_arm rfl size_putBA_string toList_putBA_string hn vs h _
-  | .fixedArray (.uint m) n hn, v =>
-      unfold encodeFast
-      exact encode_fixed_fused_arm (emitPrim (.uint m)) rfl (by simp [staticSize])
-        (by simp [emitVal]) n hn v
-  | .fixedArray (.int m) n hn, v =>
-      unfold encodeFast
-      exact encode_fixed_fused_arm (emitPrim (.int m)) rfl (by simp [staticSize])
-        (by simp [emitVal]) n hn v
-  | .fixedArray .bool n hn, v =>
-      unfold encodeFast
-      exact encode_fixed_fused_arm (emitPrim .bool) rfl (by simp [staticSize])
-        (by simp [emitVal]) n hn v
-  | .fixedArray (.bytesN m) n hn, v =>
-      unfold encodeFast
-      exact encode_fixed_fused_arm (emitPrim (.bytesN m)) rfl (by simp [staticSize])
-        (by simp [emitVal]) n hn v
-  | .fixedArray .address n hn, v =>
-      unfold encodeFast
-      exact encode_fixed_fused_arm (emitPrim .address) rfl (by simp [staticSize])
-        (by simp [emitVal]) n hn v
-  | .uint _, v | .int _, v | .bool, v | .address, v | .bytesN _, v | .bytes, v | .string, v
-  | .fixedArray (.array _) _ _, v | .fixedArray (.fixedArray _ _ _) _ _, v
-  | .fixedArray (.tuple _ _) _ _, v
-  | .tuple _ _, v
-  | .array (.array _), v | .array (.fixedArray _ _ _), v
-  | .array (.tuple _ _), v =>
-      exact encode_nonarray_arm _ v
+  apply ByteArray.data_inj
+  rw [← Array.toList_inj, encode, Builder.data_toList_run, encodeFast]
+  split
+  · next ht => rw [data_toList_emitVal ht, data_toList_emptyLinear, List.nil_append]
+  · rw [emitAnyRun, data_toList_emitAny, data_toList_emptyLinear, List.nil_append]
