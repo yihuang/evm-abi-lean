@@ -434,12 +434,10 @@ Theorems* section, on compiled code.
 
 ### What it costs
 
-Compilation removes the *layout* overhead and nothing else, so the win depends
-on how expensive the words themselves are: 2.25× on `(bool × 8)`, where cheap
-words make the layout the work, down to 1.06× on full-width `uint256[]`, where
-the word codec dominates and there is little left to remove.  The tables, and
-the three optimizations measured and rejected, are in
-[docs/performance.md](docs/performance.md).
+Compilation removes the *layout* overhead and nothing else.  That pays when
+decoding tuples, and not when encoding, where the streaming `encode` already
+does without it.  The tables, and the optimizations measured and rejected, are
+in [docs/performance.md](docs/performance.md).
 
 ## Proof Structure
 
@@ -463,7 +461,7 @@ The proof is built in incremental layers, each reusable independently:
 | **14. Compiler target** | `Compile` + `Compile.Decode` | The layout machine (`Acc`, its invariant `Acc.Inv` and one lemma per instruction) and the element loops; the component readers, element loops and compound clauses of the decoder; `Denotes` and `Reads` — the contracts every compiled codec is proved to satisfy |
 | **15. Compiler** | `Compile.Meta` | `abi_encoder` / `abi_decoder` / `abi_codec` — emit a codec specialised to one type, with its correctness theorems, at elaboration time |
 | **Tests** | `Tests` | Spec-vector encoding checks (sam, f, g), roundtrip regression, positive/negative canonical validation tests, packed encoding checks, builder and executable-encoder checks, offset-decoder checks (including degenerate and truncated buffers), human-readable ABI tests, compiled-codec checks against the same spec vectors, and its negative vectors |
-| **Bench** | `Bench` | `lake build bench` — one binary, two halves: keyed `BENCH <key> <ns/op> <bytes>` regression rows, one per `encodeFast`/decoder arm (CI diffs these per row against the merge base under callgrind), and `--explore` sections comparing `Spec.encode` / `Spec.encodeByteArray` / runtime `encode`, `Spec.decodeStrict` / `decodeStrict`, compiled vs generic codecs, and the word codec probes |
+| **Bench** | `Bench` | `lake build bench` — one binary, two halves: keyed `BENCH <key> <ns/op> <bytes>` regression rows, one per code path the codec dispatches to (CI diffs their instructions per rep against the merge base under callgrind), and `--explore` sections comparing `Spec.encode` / `Spec.encodeByteArray` / runtime `encode`, `Spec.decodeStrict` / `decodeStrict`, compiled vs generic codecs, and the word codec probes |
 
 The separation of the **head/tail combinator (Parts)** from the **type-indexed codec (Spec)** is the key architectural decision:
 the combinatorial heart of the ABI offset arithmetic is proved once on `List Part`,
