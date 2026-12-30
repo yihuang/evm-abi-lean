@@ -158,7 +158,7 @@ theorem toList_putBA (t : Ty) (v : ValBA t) :
 so the roundtrip, the static roundtrip, canonicity and the strict roundtrip
 transport to the runtime encoder without reproving anything.
 
-Compiled, that is worth 6× on a flat `bytes[]` and 92× at nesting depth 200 —
+Compiled, that is worth 4.6× on a flat `bytes[]` and 132× at nesting depth 200 —
 `Spec.encode` re-copies a `d`-deep value's bytes `d` times where the builder
 stays linear.  Numbers and method are in [docs/performance.md](docs/performance.md).
 
@@ -192,7 +192,7 @@ theorem isCanonical_iff (t : Ty) (ba : ByteArray)
 — the roundtrip returning the very same `ValBA` value, not merely one with
 the same denotation, plus `encode_of_decodeStrict` and
 `decodeStrict_eq_some_iff`.  Compiled, the offset cursors decode a `bytes[]`
-3.5× faster than the list ones ([performance](docs/performance.md)).
+4.0× faster than the list ones ([performance](docs/performance.md)).
 
 ## Human-Readable ABI
 
