@@ -13,14 +13,16 @@ dispatches to, printed as
 BENCH <key> <ns/op> <bytes>
 ```
 
-That is what CI compares: `scripts/cg_counts.py` counts instructions per row
+That is what CI compares: `scripts/cg_counts.py` counts instructions per rep
 under callgrind (deterministic), `scripts/bench_ab.py` ranks wall-clock runs
 against the merge base, and the `Linear writes` step runs `--once` under
-`LEAN_ABORT_ON_NONLINEAR=1`.  The row set comes from the `match` in
-`Codec/Stream.lean`, not from what is interesting to look at: an arm with no
-row is an arm whose regression is invisible.  Nanoseconds, not microseconds —
-rounded to microseconds a row at 11 µs/op moves in steps of 9%.  Reps come
-from a time budget, so every row carries the same noise.
+`LEAN_ABORT_ON_NONLINEAR=1`.  The row set comes from what the codec
+dispatches on and from where a value sits — a bare array, an array among a
+call's arguments, an array of tuples, a nested array — not from what is
+interesting to look at: a path with no row is a path whose regression is
+invisible.  Nanoseconds, not microseconds — rounded to
+microseconds a row at 11 µs/op moves in steps of 9%.  Reps come from a time
+budget, so every row carries the same noise.
 
 **Exploratory sections** — the cross-implementation comparisons (`Spec`'s
 list codec against the builder and against packed `ValBA` payloads, the
@@ -31,7 +33,9 @@ quotes them.
 
 ```
 bench                     # regression rows, then the exploratory sections
-bench --once              # one rep per regression row, no probe (callgrind)
+bench --once              # one rep per regression row, no probe
+bench --reps=N <key>      # exactly N reps, no probe (callgrind: two runs that
+                          # differ only in N differ by the reps and nothing else)
 bench <key> [...]         # only those regression rows
 bench --explore           # only the exploratory sections
 ```
@@ -72,8 +76,9 @@ def budgetNs : Nat := 50000000
 def maxReps : Nat := 4000000
 
 structure Opts where
-  /-- One rep, no probe: the shape a deterministic profiler wants. -/
-  once : Bool := false
+  /-- A fixed rep count and no probe: the shape a deterministic profiler
+  wants.  `--once` is `--reps=1`. -/
+  reps : Option Nat := none
   /-- Run only the exploratory sections. -/
   explore : Bool := false
   /-- Run only these keys; empty runs all of them. -/
@@ -82,7 +87,8 @@ structure Opts where
 
 def parseArgs (args : List String) : Opts :=
   args.foldl (init := {}) fun o a =>
-    if a == "--once" then { o with once := true }
+    if a == "--once" then { o with reps := some 1 }
+    else if a.startsWith "--reps=" then { o with reps := (a.drop 7).toNat? }
     else if a == "--explore" then { o with explore := true }
     else { o with keys := o.keys ++ [a] }
 
@@ -92,12 +98,14 @@ def Opts.wants (o : Opts) (key : String) : Bool :=
 /-- Time one row and print it.  The caller has already checked `wants`, so
 that the values a skipped row would need are never built. -/
 def Opts.emit (o : Opts) (key : String) (act : Nat → Nat) : IO Unit := do
-  let n ← if o.once then pure 1 else do
-    -- one untimed rep pays the first-touch page faults, then a short probe
-    -- sizes the real run
-    let _ ← timed 1 act
-    let (probe, _) ← timed 8 act
-    pure (min maxReps (max 8 (budgetNs / max probe 1)))
+  let n ← match o.reps with
+    | some k => pure k
+    | none => do
+      -- one untimed rep pays the first-touch page faults, then a short probe
+      -- sizes the real run
+      let _ ← timed 1 act
+      let (probe, _) ← timed 8 act
+      pure (min maxReps (max 8 (budgetNs / max probe 1)))
   let (ns, sz) ← timed n act
   IO.println s!"BENCH {key} {ns} {sz}"
 
@@ -184,11 +192,30 @@ def nestVal : (k : Nat) → ValBA (nest k)
   | 0 => (bytesBA 256 (by decide), ())
   | k + 1 => (bytesBA 256 (by decide), nestVal k, ())
 
-/-- A statically sized tuple: the one arm of `encodeFast` that is neither an
-array nor `emitAnyRun`, reached through `t.isStatic`. -/
+/-- A statically sized tuple: `encodeFast`'s static branch, which streams
+through `emitVal` with no size pass. -/
 def staticTy : Ty := .tuple (.uint 32) [.bool, .bytesN 32, .address]
 
 def staticVal : ValBA staticTy := (wideWord, true, word32, wideAddress, ())
+
+/-! Fixtures for the rows where the array is not the whole value. -/
+
+/-- `(address, T[])`: a call that takes an array. -/
+def argsTy (t : Ty) : Ty := .tuple .address [.array t]
+
+def argsVal {t : Ty} (v : ValBA t) (n : Nat) (h : n < 2 ^ 64) : ValBA (argsTy t) :=
+  (wideAddress, arrayOf v n h, ())
+
+/-- A static struct: an array of these takes the generic element loop. -/
+def structTy : Ty := .tuple (.uint 32) [.bool]
+
+def structVal : ValBA structTy := (wideWord, true, ())
+
+/-- A struct with a dynamic field: an array of these is the tree-driven run,
+a size-tree node and an offset word per element. -/
+def dynStructTy : Ty := .tuple (.uint 32) [.bytes]
+
+def dynStructVal : ValBA dynStructTy := (wideWord, bytesBA 100 (by decide), ())
 
 /-! ## rows
 
@@ -233,6 +260,12 @@ def staticArrayRows (o : Opts) (encKey decKey : String) (t : Ty) (v : ValBA t)
     (n : Nat) (h : n < 2 ^ 64) : IO Unit := do
   encodeRow o encKey (.array t) fun _ => arrayOf v n h
   decodeRow o decKey (.array t) fun _ => encode (.array t) (arrayOf v n h)
+
+/-- The rows for `(address, t[])`: the array as a call argument. -/
+def argsRows (o : Opts) (encKey decKey : String) (t : Ty) (v : ValBA t)
+    (n : Nat) (h : n < 2 ^ 64) : IO Unit := do
+  encodeRow o encKey (argsTy t) fun _ => argsVal v n h
+  decodeRow o decKey (argsTy t) fun _ => encode (argsTy t) (argsVal v n h)
 
 /-- The `fixedArray` sibling of `staticArrayRows`: `t[n]`, no length word. -/
 def fixedArrayRows (o : Opts) (encKey decKey : String) (t : Ty) (v : ValBA t)
@@ -578,20 +611,20 @@ def benchWordCodec : IO Unit := do
 
 /-- The regression rows: one keyed `BENCH` line each. -/
 def regressionRows (o : Opts) : IO Unit := do
-  -- `.array .bytes` — the dynamic-element arm, with and without padding
+  -- `bytes[]` — the streamed payload run, with and without padding
   bytesArrayEncode o "encode/bytes-array/500"       256 (by decide) 500  (by decide)
   bytesArrayEncode o "encode/bytes-array/2000"      256 (by decide) 2000 (by decide)
   bytesArrayEncode o "encode/bytes-unaligned/2000"  100 (by decide) 2000 (by decide)
   bytesArrayDecode o "decode/bytes-array/500"       256 (by decide) 500  (by decide)
   bytesArrayDecode o "decode/bytes-unaligned/2000"  100 (by decide) 2000 (by decide)
 
-  -- `.array .string` — the second dynamic-element arm
+  -- `string[]` — the same run, through `toUTF8` / `fromUTF8?`
   encodeRow o "encode/string-array/500" (.array .string) fun _ =>
     arrayOf text 500 (by decide)
   decodeRow o "decode/string-array/500" (.array .string) fun _ =>
     encode (.array .string) (arrayOf text 500 (by decide))
 
-  -- the fused static-element arms, and the two signed-value paths
+  -- the fused static-element loops, and the two signed-value paths
   staticArrayRows o "encode/uint256-array/1000" "decode/uint256-array/1000"
     (.uint 32) wideWord 1000 (by decide)
   staticArrayRows o "encode/uint256-small-array/1000" "decode/uint256-small-array/1000"
@@ -615,7 +648,7 @@ def regressionRows (o : Opts) : IO Unit := do
   staticArrayRows o "encode/int128-neg-array/1000" "decode/int128-neg-array/1000"
     (.int 16) negInt128 1000 (by decide)
 
-  -- fixed-size arrays: no length word, and a separate fast-path arm
+  -- fixed-size arrays: no length word, and static ones skip the size pass
   fixedArrayRows o "encode/fixed-uint256/1000" "decode/fixed-uint256/1000"
     (.uint 32) wideWord 1000 (by decide)
   fixedArrayRows o "encode/fixed-int256/1000" "decode/fixed-int256/1000"
@@ -637,6 +670,22 @@ def regressionRows (o : Opts) : IO Unit := do
   -- element).
   staticArrayRows o "encode/address-array/500" "decode/address-array/500"
     .address wideAddress 500 (by decide)
+
+  -- an array among a call's arguments
+  argsRows o "encode/args-uint256-array/1000" "decode/args-uint256-array/1000"
+    (.uint 32) wideWord 1000 (by decide)
+  argsRows o "encode/args-bytes-array/500" "decode/args-bytes-array/500"
+    .bytes (bytesBA 256 (by decide)) 500 (by decide)
+
+  -- arrays of structs
+  staticArrayRows o "encode/struct-array/1000" "decode/struct-array/1000"
+    structTy structVal 1000 (by decide)
+  staticArrayRows o "encode/dyn-struct-array/500" "decode/dyn-struct-array/500"
+    dynStructTy dynStructVal 500 (by decide)
+
+  -- a nested array
+  staticArrayRows o "encode/nested-uint256-array/100" "decode/nested-uint256-array/100"
+    (.array (.uint 32)) (arrayOf wideWord 10 (by decide)) 100 (by decide)
 
   -- compiled decoders: their element loop is specialised at the `abi_codec` site
   decodeRowWith o "decode/compiled-uint256-array/2000" wordArray.decodeStrict
@@ -715,5 +764,5 @@ def main (args : List String) : IO Unit := do
   let o := parseArgs args
   if !o.explore || !o.keys.isEmpty then
     regressionRows o
-  if o.explore || (o.keys.isEmpty && !o.once) then
+  if o.explore || (o.keys.isEmpty && o.reps.isNone) then
     explore

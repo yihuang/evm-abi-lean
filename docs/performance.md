@@ -6,7 +6,7 @@ Every number here comes from `Bench`, on an Apple M-series machine:
 lake build bench && ./.lake/build/bin/bench
 ```
 
-Last refreshed against `2c533b8` (Lean v4.37.0, M4 Max).  Re-run the whole
+Last checked against `d54c828` (Lean v4.37.0, M4 Max).  Re-run the whole
 bench when you touch a codec path, not just the row you aimed at — the
 `address` regression below went unrecorded for two releases.
 
@@ -97,7 +97,7 @@ faster side in bold:
 value (`encodeUint (decodeBEU a)`) — so both codecs moved bytes the buffer
 already held by way of a bignum. Against a build of #45's parent:
 
-| generic row | #44 | #45 | now |
+| generic row | #44 | #45 | fixed |
 |---|---|---|---|
 | `(address, uint256)` encode | 56 ns | 254 ns | **74 ns** |
 | `(address, uint256, bytes)` encode | 192 ns | 403 ns | **220 ns** |
@@ -172,9 +172,8 @@ computing them (2.0× on `bytes[]`), and dynamic padding is copied rather than
 pushed (`Chunks.emitZeros`, 1.16× on the unaligned row) — and, where the
 payload is already word aligned, not written at all (`Builder.appendZeros`,
 45 ns → 28 ns a value, the floor of writing the payload alone; 1.2× on
-`bytes32[]`). After those, `bytes[]`
-encodes at 0.44 ns/byte and decodes at 0.34 ns/byte — memcpy-bound, and what
-is left above that floor is the word codec.
+`bytes32[]`). `bytes[]` now encodes at 0.1 ns/byte and decodes at 0.2 —
+memcpy-bound, and what is left above that floor is the word codec.
 
 Full-width words used to pay the scratch buffer anyway: `putWord` allocated
 a 32-byte `ByteArray` per word, filled it, and `emit` copied it again. The
@@ -389,3 +388,7 @@ early draft of the word-codec section reported 32000 `ByteArray.push`es in
 "3 ns". `timed` hands every action its iteration index, and the index has to
 reach the *work*, not just the returned sum. A row that closes over a function
 parameter is already safe; one written against top-level definitions is not.
+
+A loop written inline is not safe even over a local: `for _ in [0:n] do
+s := s + (encode t v).size` ran 222 instructions an iteration here. Route the
+work through a function that takes the index.

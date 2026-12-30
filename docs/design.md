@@ -107,7 +107,7 @@ complete type grammar.
    is the same builder run for real, and
    `data_toList_encodeByteArray : (Spec.encodeByteArray t v).data.toList = Spec.encode t v`
    ties them.  Proofs stay on `List UInt8`; execution never builds one.
-   2.9× faster on flat values and asymptotically faster on nested ones (§3.7).
+   Faster by a constant on flat values, asymptotically on nested ones (§3.7).
 
 9. **An ABI compiler.**  `abi_codec foo "…"` (`EvmAbi.Compile.Meta`) reads a
    type at elaboration time and emits Lean code specialised to it in both
@@ -374,10 +374,10 @@ its denotation is `Part.headSize`/`tailSize` and `putHeads`, which read the
 cached `size`.  `Builder.size_eq_length_toList` rewrites that back to
 `toList.length`, so every statement stays on the specification side.
 
-Measured by `Bench.lean` (compiled; the win rests on the `@[extern]`
-`ByteArray` primitives, so interpreted runs show the opposite): 2.9× on flat
-`bytes[]` values, and 16×/53× at tuple nesting depth 50/200, where the
-specification encoder is quadratic and the builder linear.
+The win is a constant factor on flat values and grows with tuple nesting, where
+the specification encoder is quadratic and the builder linear.  It rests on the
+`@[extern]` `ByteArray` primitives, so interpreted runs show the opposite
+([performance](performance.md)).
 
 ### 3.8 The ABI Compiler (`Compile.lean`, `Compile/Decode.lean`, `Compile/Meta.lean`)
 
@@ -474,11 +474,9 @@ head-size constant the compiler folds into `Acc.start` is justified, not
 assumed: `headSizes_partsOfTupleBA` proves the numeral is the head section's
 real size.
 
-Measured (`Bench.lean`, compiled): encoding 2.2× on `(bool × 8)` and 1.8× on
-`bool[100]`, decoding 1.8× and 1.4× on the same, where the words are cheap and
-the layout is the work; 1.02–1.19× on `uint256`/`bytes` shapes, where
-`Binary`'s word codec (~700 ns per full-width word, against tens of
-nanoseconds of layout) dominates and there is little left to remove.
+What it buys is measured in [performance](performance.md): a compiled decoder is
+faster on tuples and level on arrays of words, and a compiled encoder is slower
+than the streaming `encode`, which has no layout overhead left to remove.
 
 The instructions are `@[inline]` and the loops `@[specialize]`, and both
 matter: an instruction is a three-field state, so folding it into the loop
