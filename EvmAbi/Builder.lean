@@ -68,6 +68,29 @@ Logically it is a no-op (`ByteArray.markLinear_eq`), so no statement moves. -/
   rw [emptyLinear, ByteArray.markLinear_eq]
   exact toList_emptyWithCapacity n
 
+/-! ## the leading zeros of a word
+
+A word whose value fits in eight bytes has 24 leading zero bytes, which can be
+copied instead of computed.  These two `encodeBEU` facts are what make that
+sound; they are really `Binary` lemmas, and live here because the word writers
+below are their only use. -/
+
+/-- Zero encodes as zeros, at any width. -/
+theorem encodeBEU_zero (m : Nat) : encodeBEU m 0 = List.replicate m 0 := by
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+      rw [Nat.add_comm, encodeBEU_add 1 m 0, Nat.zero_div, ih,
+        show encodeBEU 1 0 = List.replicate 1 0 from rfl,
+        List.replicate_append_replicate, Nat.add_comm]
+
+/-- **The leading zeros are free**: a value that fits in `k` bytes has the
+other `m` bytes of its `k + m`-wide encoding zero, so they need not be
+computed — only copied. -/
+theorem encodeBEU_pad {k n : Nat} (h : n < 256 ^ k) (m : Nat) :
+    encodeBEU (k + m) n = List.replicate m 0 ++ encodeBEU k n := by
+  rw [encodeBEU_add k m n, Nat.div_eq_of_lt h, encodeBEU_zero]
+
 /-- The shape of a builder: a tree whose leaves are byte runs and whose
 `append` nodes cost `O(1)`.  Wrapped by `Builder`, which adds the cached
 byte count. -/
@@ -303,31 +326,6 @@ theorem data_toList_wordOneBuf : wordOneBuf.data.toList = encodeBEU 32 1 := by
   rw [wordOneBuf, List.toList_data_toByteArray]
   decide
 
-/-- Taking the written part of a splice. -/
-theorem take_splice (l e : List UInt8) (off : Nat) (h : off + e.length ≤ l.length) :
-    (l.take off ++ e ++ l.drop (off + e.length)).take (off + e.length) = l.take off ++ e := by
-  have hl : (l.take off ++ e).length = off + e.length := by
-    rw [List.length_append, List.length_take, Nat.min_eq_left (by omega)]
-  rw [← hl, List.take_left]
-
-/-- Dropping past the written part of a splice. -/
-theorem drop_splice (l e : List UInt8) (off k : Nat) (h : off + e.length ≤ l.length) :
-    (l.take off ++ e ++ l.drop (off + e.length)).drop (off + e.length + k)
-      = l.drop (off + e.length + k) := by
-  have hl : (l.take off ++ e).length = off + e.length := by
-    rw [List.length_append, List.length_take, Nat.min_eq_left (by omega)]
-  rw [← hl, List.drop_length_add_append, List.drop_drop]
-
-/-- A write at `off + e₁.length` extends a splice at `off`: two adjacent
-writes compose into one. -/
-theorem splice_next (l e₁ e₂ : List UInt8) (off : Nat)
-    (h : off + e₁.length + e₂.length ≤ l.length) :
-    (l.take off ++ e₁ ++ l.drop (off + e₁.length)).take (off + e₁.length) ++ e₂
-        ++ (l.take off ++ e₁ ++ l.drop (off + e₁.length)).drop (off + e₁.length + e₂.length)
-      = l.take off ++ (e₁ ++ e₂) ++ l.drop (off + e₁.length + e₂.length) := by
-  rw [take_splice l e₁ off (by omega), drop_splice l e₁ off e₂.length (by omega)]
-  simp [List.append_assoc]
-
 /-- Append 32 zero bytes: the size advance a limb write needs, in one
 `copySlice` (the same call `pushZeros32` makes with `n = 32`). -/
 def growWord (acc : ByteArray) : ByteArray := pushZeros32 acc 32
@@ -339,119 +337,6 @@ theorem data_toList_growWord (acc : ByteArray) :
 theorem size_growWord (acc : ByteArray) : (growWord acc).size = acc.size + 32 := by
   rw [ByteArray.size_eq_toList_length, data_toList_growWord, List.length_append,
     List.length_replicate, ← ByteArray.size_eq_toList_length]
-
-/-- Write a list of limbs at consecutive eight-byte offsets.  The `List` shape
-of `emitQuad`; never run. -/
-def setBELimbs (xs : List UInt64) (ba : ByteArray) (off : Nat)
-    (h : off + 8 * xs.length ≤ ba.size) : ByteArray :=
-  match xs with
-  | [] => ba
-  | x :: xs =>
-      have hx : off + 8 ≤ ba.size := by
-        simp only [List.length_cons, Nat.mul_succ] at h; omega
-      setBELimbs xs (setBELimb x ba off hx) (off + 8)
-        (by rw [size_setBELimb]; simp only [List.length_cons, Nat.mul_succ] at h; omega)
-
-/-- The limbs are all eight bytes long, so `n` of them are `8 * n`. -/
-theorem length_flatten_map_encodeBEU (xs : List UInt64) :
-    ((xs.map fun x => encodeBEU 8 x.toNat).flatten).length = 8 * xs.length := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih =>
-      simp only [List.map_cons, List.flatten_cons, List.length_append, List.length_cons,
-        length_encodeBEU]
-      omega
-
-theorem data_toList_setBELimbs (xs : List UInt64) (ba : ByteArray) (off : Nat)
-    (h : off + 8 * xs.length ≤ ba.size) :
-    (setBELimbs xs ba off h).data.toList
-      = ba.data.toList.take off ++ (xs.map fun x => encodeBEU 8 x.toNat).flatten
-        ++ ba.data.toList.drop (off + 8 * xs.length) := by
-  induction xs generalizing ba off with
-  | nil => simp [setBELimbs]
-  | cons x xs ih =>
-      have hx : off + 8 ≤ ba.size := by
-        simp only [List.length_cons, Nat.mul_succ] at h; omega
-      have h1 : (setBELimb x ba off hx).size = ba.size := size_setBELimb x ba off hx
-      have hx' : off + 8 + 8 * xs.length ≤ (setBELimb x ba off hx).size := by
-        rw [h1]; simp only [List.length_cons, Nat.mul_succ] at h; omega
-      have hrec : setBELimbs (x :: xs) ba off h
-          = setBELimbs xs (setBELimb x ba off hx) (off + 8) hx' := rfl
-      rw [hrec, ih (setBELimb x ba off hx) (off + 8) hx', data_toList_setBELimb]
-      have hblen : ba.data.toList.length = ba.size := (ByteArray.size_eq_toList_length ba).symm
-      have hflen := length_flatten_map_encodeBEU xs
-      have hidx : off + 8 * (xs.length + 1) = off + 8 + 8 * xs.length := by omega
-      have hl : off + 8 + 8 * xs.length ≤ ba.data.toList.length := by
-        rw [hblen]; simp only [List.length_cons, Nat.mul_succ] at h; omega
-      have hsp := splice_next (l := ba.data.toList) (e₁ := encodeBEU 8 x.toNat)
-        (e₂ := (xs.map fun y => encodeBEU 8 y.toNat).flatten) off
-        (by rw [hflen]; exact hl)
-      simp only [length_encodeBEU] at hsp
-      simp only [List.length_cons]
-      rw [hidx, ← hflen, hsp]
-      simp only [List.map_cons, List.flatten_cons, List.append_assoc]
-
-/-- Append a full 32-byte word from its four limbs, most significant first:
-one growing `copySlice` and 32 `set`s. -/
-def emitQuad (acc : ByteArray) (a b c d : UInt64) : ByteArray :=
-  let g := growWord acc
-  have hg : g.size = acc.size + 32 := size_growWord acc
-  let o := g.size - 32
-  let g1 := setBELimb a g o (by omega)
-  have h1 : g1.size = g.size := size_setBELimb a g o _
-  let g2 := setBELimb b g1 (o + 8) (by omega)
-  have h2 : g2.size = g.size := by rw [size_setBELimb]; exact h1
-  let g3 := setBELimb c g2 (o + 16) (by omega)
-  have h3 : g3.size = g.size := by rw [size_setBELimb]; exact h2
-  setBELimb d g3 (o + 24) (by omega)
-
-theorem data_toList_emitQuad (acc : ByteArray) (a b c d : UInt64) :
-    (emitQuad acc a b c d).data.toList
-      = acc.data.toList ++ encodeBEU 8 a.toNat ++ encodeBEU 8 b.toNat
-        ++ encodeBEU 8 c.toNat ++ encodeBEU 8 d.toNat := by
-  have hg : (growWord acc).size = acc.size + 32 := size_growWord acc
-  have hlen : acc.data.toList.length = acc.size :=
-    (ByteArray.size_eq_toList_length acc).symm
-  have hr : emitQuad acc a b c d
-      = setBELimbs [a, b, c, d] (growWord acc) ((growWord acc).size - 32)
-          (by simp only [List.length_cons, List.length_nil, Nat.mul_succ, Nat.mul_zero]; omega) := rfl
-  rw [hr, data_toList_setBELimbs, data_toList_growWord, hg]
-  simp only [List.length_cons, List.length_nil, Nat.mul_succ, Nat.mul_zero]
-  rw [show acc.size + 32 - 32 = acc.size from by omega, ← hlen, List.take_append_length,
-    List.drop_length_add_append 32]
-  simp only [List.drop_replicate, Nat.sub_self, List.map_cons, List.map_nil,
-    List.flatten_cons, List.flatten_nil, List.append_nil, List.append_assoc]
-  simp
-
-/-- Shifting twice is shifting by the sum. -/
-theorem shiftRight_shiftRight (n a b : Nat) : (n >>> a) >>> b = n >>> (a + b) := by
-  simp only [Nat.shiftRight_eq_div_pow, ← Nat.div_div_eq_div_mul, Nat.pow_add]
-
-/-- The width-32 encoding splits into its four eight-byte windows, most
-significant first — the `Nat` counterpart of binary's `encodeBEU_byteSize_limbs`,
-which is about a `UInt256`'s limbs. -/
-theorem encodeBEU_32_split (n : Nat) :
-    encodeBEU 32 n
-      = encodeBEU 8 (UInt64.ofNat (n >>> 192)).toNat
-        ++ encodeBEU 8 (UInt64.ofNat (n >>> 128)).toNat
-        ++ encodeBEU 8 (UInt64.ofNat (n >>> 64)).toNat
-        ++ encodeBEU 8 (UInt64.ofNat n).toNat := by
-  rw [encodeBEU_chunk (by omega : 8 ≤ 32) n,
-    encodeBEU_chunk (by omega : 8 ≤ 24) (n >>> 64),
-    encodeBEU_chunk (by omega : 8 ≤ 16) ((n >>> 64) >>> 64),
-    shiftRight_shiftRight n 64 64, shiftRight_shiftRight n 128 64,
-    ← encodeBEU_window (by omega : 8 ≤ 8) (n >>> 192)]
-
-/-- Append a 32-byte word from a `Nat` that does not fit one machine word: its
-four eight-byte windows, top limb first, through `emitQuad`. -/
-def emitLargeWord (acc : ByteArray) (n : Nat) : ByteArray :=
-  emitQuad acc (UInt64.ofNat (n >>> 192)) (UInt64.ofNat (n >>> 128))
-    (UInt64.ofNat (n >>> 64)) (UInt64.ofNat n)
-
-theorem data_toList_emitLargeWord (acc : ByteArray) (n : Nat) :
-    (emitLargeWord acc n).data.toList = acc.data.toList ++ encodeBEU 32 n := by
-  rw [emitLargeWord, data_toList_emitQuad, encodeBEU_32_split]
-  simp [List.append_assoc]
 
 /-- Append a word whose value fits in eight bytes: 24 zeros and the `UInt64`,
 written as one growing `copySlice` and eight `set`s.
@@ -477,21 +362,6 @@ theorem data_toList_emitSmallWord (acc : ByteArray) (x : UInt64) :
   rw [← hlen, List.take_length_add_append 24, List.drop_length_add_append 32]
   simp
 
-/-- A `UInt256`'s width-32 encoding is its four limbs' eight-byte encodings. -/
-theorem encodeBEU_32_limbs (w : UInt256) :
-    encodeBEU 32 w.toNat
-      = encodeBEU 8 w.l0.toNat ++ encodeBEU 8 w.l1.toNat
-        ++ encodeBEU 8 w.l2.toNat ++ encodeBEU 8 w.l3.toNat := by
-  rw [encodeBEU_32_split,
-    show (UInt64.ofNat (w.toNat >>> 192)).toNat = w.l0.toNat from by
-      rw [UInt64.toNat_ofNat']; exact UInt256.toNat_window_l0 w,
-    show (UInt64.ofNat (w.toNat >>> 128)).toNat = w.l1.toNat from by
-      rw [UInt64.toNat_ofNat']; exact UInt256.toNat_window_l1 w,
-    show (UInt64.ofNat (w.toNat >>> 64)).toNat = w.l2.toNat from by
-      rw [UInt64.toNat_ofNat']; exact UInt256.toNat_window_l2 w,
-    show (UInt64.ofNat w.toNat).toNat = w.l3.toNat from by
-      rw [UInt64.toNat_ofNat']; exact UInt256.toNat_window_l3 w]
-
 /-- Push one 32-byte word onto the accumulator, most significant limb first.
 A word whose top three limbs are zero — most `uint` values in practice — is
 `emitSmallWord`: 24 zeros in the grow and eight stores, rather than 32. -/
@@ -507,10 +377,23 @@ theorem data_toList_emitWord (acc : ByteArray) (w : UInt256) :
   · next h =>
       simp only [Bool.and_eq_true, beq_iff_eq] at h
       obtain ⟨⟨h0, h1⟩, h2⟩ := h
-      have hz : encodeBEU 8 0 = List.replicate 8 0 := by decide
-      rw [data_toList_emitSmallWord, hb, encodeBEU_32_limbs, h0, h1, h2]
-      simp only [UInt64.toNat_zero, hz, List.replicate_append_replicate, List.append_assoc]
+      -- the word is its low limb, so its encoding is 24 zeros and that limb
+      have hw : w.toNat = w.l3.toNat := by
+        rw [UInt256.toNat_eq_limbs, h0, h1, h2]
+        simp
+      rw [data_toList_emitSmallWord, hb, hw, show (32 : Nat) = 8 + 24 from rfl,
+        encodeBEU_pad (by have := UInt64.toNat_lt w.l3; omega) 24, List.append_assoc]
   · next _ => rw [UInt256.pushBE_eq, hb]
+
+/-- Push the word of a `Nat` of any size, through `UInt256.ofNat`.  The cold
+half of the encoder's `emitUintWord`, and a definition of its own so that half
+stays a tail call and the hot one needs no stack frame. -/
+def emitWordOfNat (acc : ByteArray) (n : Nat) : ByteArray :=
+  emitWord acc (UInt256.ofNat n)
+
+theorem data_toList_emitWordOfNat (acc : ByteArray) (n : Nat) :
+    (emitWordOfNat acc n).data.toList = acc.data.toList ++ bytesOfWord (UInt256.ofNat n) :=
+  data_toList_emitWord acc _
 
 /-- Zero runs by copy: a full buffer at a time, then the remainder. -/
 def emitZerosFast (acc : ByteArray) (n : Nat) : ByteArray :=
@@ -558,25 +441,7 @@ end Chunks
 
 `pushZeros32` is what makes `word32Small` cheap: a word whose value fits in
 eight bytes has 24 leading zero bytes, and copying them out of `zeroBuf`
-beats computing them.  The two `encodeBEU` facts below are what make it
-sound; they are really `Binary` lemmas, and live here because this is their
-only use. -/
-
-/-- Zero encodes as zeros, at any width. -/
-theorem encodeBEU_zero (m : Nat) : encodeBEU m 0 = List.replicate m 0 := by
-  induction m with
-  | zero => rfl
-  | succ m ih =>
-      rw [Nat.add_comm, encodeBEU_add 1 m 0, Nat.zero_div, ih,
-        show encodeBEU 1 0 = List.replicate 1 0 from rfl,
-        List.replicate_append_replicate, Nat.add_comm]
-
-/-- **The leading zeros are free**: a value that fits in `k` bytes has the
-other `m` bytes of its `k + m`-wide encoding zero, so they need not be
-computed — only copied. -/
-theorem encodeBEU_pad {k n : Nat} (h : n < 256 ^ k) (m : Nat) :
-    encodeBEU (k + m) n = List.replicate m 0 ++ encodeBEU k n := by
-  rw [encodeBEU_add k m n, Nat.div_eq_of_lt h, encodeBEU_zero]
+beats computing them (`encodeBEU_pad`, above `Chunks`). -/
 
 /-- A 32-byte big-endian word whose value fits in eight bytes: the 24 leading
 zeros copied in one `copySlice`, then the single `UInt64` chunk that can be
@@ -783,6 +648,10 @@ instance : Monad GetBA where
     match x.run ba ho to E with
     | none => none
     | some r => (f r.val).run ba r.head r.tails r.frontier⟩
+
+/-- Two `GetBA` programs that run the same are the same. -/
+theorem ext_run {x y : GetBA α} (h : x.run = y.run) : x = y := by
+  cases x; cases y; congr
 
 @[simp] theorem pure_run (a : α) (ba : ByteArray) (ho to E : Nat) :
     (pure a : GetBA α).run ba ho to E = some ⟨a, ho, to, E⟩ := rfl

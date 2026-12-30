@@ -1252,8 +1252,7 @@ private def streamsLikeBuilder (t : Ty) (v : ValBA t) : Bool :=
   encode t v == Spec.encodeByteArray t (ValBA.toList t v)
 
 /-- `bool[]` and `address[]` no longer build a `UInt256`; a negative `int[]`
-has a two's complement just under `2 ^ 256`, so it takes `emitUintWord`'s
-fallback. -/
+is a word with every limb set, so it takes `emitWord`'s wide branch. -/
 example : streamsLikeBuilder (.array .bool) ⟨[true, false, true, true], by decide⟩ := by
   native_decide
 
@@ -1295,7 +1294,7 @@ example : streamsLikeBuilder (.array (.uint 32)) ⟨[], by decide⟩ := by nativ
 `decodeBAValFast_eq_spec` proves the offset walker and the specification
 composition equal for every type, and `decodeBAValFast_eq` folds that into
 "the walker *is* the definition"; the compile step — the `@[csimp]` swap
-`decodeBAVal_eq_fused`, which is what compiled code acts on — is what these
+`decodeBAVal_eq_fast`, which is what compiled code acts on — is what these
 rows run.  `decode` counts the bytes the
 runtime decoder consumed and `Spec.decode` the bytes the specification consumed
 on the same buffer, so a fused `uint` arm that stops at the wrong place, or a
@@ -1377,5 +1376,69 @@ example :
       (List.toByteArray (((encode (.array (.uint 32)) ⟨[⟨7, by decide⟩], by decide⟩).data.toList
         ++ [0, 0])))).isNone := by
   native_decide
+
+/-! ## the fused walks at depth
+
+The same checks as above — the encoder against the builder, the strict decoder
+against the specification — for arrays that are not the whole value, which
+reach the fused loops through the walkers' array clauses. -/
+
+/-- One value through every route: a payload run and a word run as call
+arguments, an array of arrays, an array of structs with a dynamic field, and
+both kinds of fixed-size array. -/
+private abbrev depthTy : Ty :=
+  .tuple .address [.array .bytes, .array (.int 32), .array (.array (.uint 8)),
+    .array (.tuple (.uint 32) [.string]), .fixedArray .bytes 2 (by decide),
+    .fixedArray .bool 3 (by decide)]
+
+private def depthVal : ValBA depthTy :=
+  (⟨((List.range 20).map (fun i => UInt8.ofNat (i + 1))).toByteArray, by decide⟩,
+   ⟨[⟨⟨#[1, 2, 3]⟩, by decide⟩, ⟨⟨Array.replicate 32 7⟩, by decide⟩, ⟨⟨#[]⟩, by decide⟩],
+     by decide⟩,
+   ⟨[ValBA.intMk (m := 32) (-1) (by decide), ValBA.intMk (m := 32) 5 (by decide)], by decide⟩,
+   ⟨[⟨[⟨1, by decide⟩, ⟨255, by decide⟩], by decide⟩, ⟨[], by decide⟩], by decide⟩,
+   ⟨[(⟨7, by decide⟩, ⟨"hi", by native_decide⟩, ()), (⟨8, by decide⟩, ⟨"", by native_decide⟩, ())],
+     by decide⟩,
+   ⟨[⟨⟨#[9]⟩, by decide⟩, ⟨⟨#[]⟩, by decide⟩], by decide⟩,
+   ⟨[true, false, true], by decide⟩,
+   ())
+
+example : streamsLikeBuilder depthTy depthVal := by native_decide
+
+/-- The strict runtime decoder against the specification, compared through
+what each decoded value encodes back to: `encode` is injective, so this is
+equality of the values without asking a nested tuple's `Val` for a
+`DecidableEq`. -/
+private def strictReencodes (t : Ty) (v : ValBA t) : Bool :=
+  let ba := encode t v
+  (decodeStrict t ba).isSome &&
+    (decodeStrict t ba).map (fun w => (encode t w).data.toList)
+      == (Spec.decodeStrict t ba.data.toList).map (Spec.encode t)
+
+example : strictReencodes depthTy depthVal := by native_decide
+
+example : decodesLikeSpec depthTy (encode depthTy depthVal) := by native_decide
+
+/-- `int256` takes every word and `int8` only its own range: the wide reader
+checks nothing, the narrow one the limbs.  `0x80` is `int8`'s first word out of
+range; all ones is `-1` at any width. -/
+private def oneWord (w : ValBA (.uint 32)) : ByteArray :=
+  encode (.array (.uint 32)) ⟨[w], by show 1 < 2 ^ 64; decide⟩
+
+example : (decodeStrict (.array (.int 32)) (oneWord
+    ⟨0x8000000000000000000000000000000000000000000000000000000000000000, by decide⟩)).isSome := by
+  native_decide
+
+example : (decodeStrict (.array (.int 1)) (oneWord ⟨0x7f, by decide⟩)).isSome := by native_decide
+
+example : (decodeStrict (.array (.int 1)) (oneWord ⟨0x80, by decide⟩)).isNone := by native_decide
+
+example : (decodeStrict (.array (.int 1)) (oneWord
+    ⟨0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, by decide⟩)).isSome := by
+  native_decide
+
+example : strictLikeSpec (.array (.int 8))
+    ⟨[ValBA.intMk (m := 8) (-1) (by decide), ValBA.intMk (m := 8) (-1000) (by decide),
+      ValBA.intMk (m := 8) 5 (by decide)], by decide⟩ := by native_decide
 
 end EvmAbi

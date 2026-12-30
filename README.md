@@ -158,7 +158,7 @@ theorem toList_putBA (t : Ty) (v : ValBA t) :
 so the roundtrip, the static roundtrip, canonicity and the strict roundtrip
 transport to the runtime encoder without reproving anything.
 
-Compiled, that is worth 6× on a flat `bytes[]` and 92× at nesting depth 200 —
+Compiled, that is worth 4.6× on a flat `bytes[]` and 132× at nesting depth 200 —
 `Spec.encode` re-copies a `d`-deep value's bytes `d` times where the builder
 stays linear.  Numbers and method are in [docs/performance.md](docs/performance.md).
 
@@ -192,7 +192,7 @@ theorem isCanonical_iff (t : Ty) (ba : ByteArray)
 — the roundtrip returning the very same `ValBA` value, not merely one with
 the same denotation, plus `encode_of_decodeStrict` and
 `decodeStrict_eq_some_iff`.  Compiled, the offset cursors decode a `bytes[]`
-3.5× faster than the list ones ([performance](docs/performance.md)).
+4.0× faster than the list ones ([performance](docs/performance.md)).
 
 ## Human-Readable ABI
 
@@ -456,7 +456,7 @@ The proof is built in incremental layers, each reusable independently:
 | **7. Dynamic primitives** | `Dynamic` | Standalone codecs for `bytes`, `string`; prefix-tolerant decoder variant |
 | **8. Head/tail combinator** | `Parts` | The core ABI layout abstraction (`Part`, `encodeParts`, offset-correctness theorems); type-independent |
 | **9. Spec codec** | `Spec` + `Spec.Roundtrip` / `Spec.Sound` / `Spec.Strict` | `Ty`-indexed `Spec.encode` (the `List UInt8` specification) and `Spec.encodeByteArray` (the same builder run into a `ByteArray`); the linear decoder `Spec.decode` (`Get2` walkers `decodeElem`/`decodeElems`/`decodeTuple`); bound-free static delegation in `Spec`; roundtrip and soundness families in their own files; strict API `Spec.decodeStrict`/`Spec.IsCanonical` and the capstones |
-| **10. Runtime codec** | `Codec` + `Codec.ByteArray` | `encode`/`decode`/`decodeStrict`/`IsCanonical` over `ByteArray` and `ValBA`; the offset primitives (`natAtBA`, `windowList`), the `ValBA` walkers, the `toList_putBA` encoder bridge, the agreement lemmas (`decodeBAVal_eq`, `decodeStrictBAVal_eq`, `decodeStrictBA_eq`) that carry the `Spec` theorems across, `ValBA.toList_injective` that carries conclusions back, and the runtime capstones (`decodeStrict_encode`, `encode_of_decodeStrict`, `decodeStrict_eq_some_iff`, `isCanonical_iff`) |
+| **10. Runtime codec** | `Codec` + `Codec.ByteArray` | `encode`/`decode`/`decodeStrict`/`IsCanonical` over `ByteArray` and `ValBA`; the offset primitives (`natAtBA`, `windowBA`), the `ValBA` walkers, the `toList_putBA` encoder bridge, the agreement lemmas (`decodeBAValFast_eq`, `decodeStrictBAVal_eq`, `decodeStrictBA_eq`) that carry the `Spec` theorems across, `ValBA.toList_injective` that carries conclusions back, and the runtime capstones (`decodeStrict_encode`, `encode_of_decodeStrict`, `decodeStrict_eq_some_iff`, `isCanonical_iff`) |
 | **11. Packed ABI** | `Packed` | Packed encoding for all-static types; primitive packed codecs, type-indexed `encodePacked`/`decodePacked`, static packed roundtrip |
 | **12. Human-readable ABI** | `HumanReadable` | Solidity-signature parser (`Ty.parse`, `AbiItem.parse`, `AbiParam.parseList`) |
 | **13. Compile-time macros** | `HumanReadable.Meta` | `ty!`, `item!`, `params!` — parse string literals at elaboration time |

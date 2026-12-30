@@ -6,9 +6,9 @@ Every number here comes from `Bench`, on an Apple M-series machine:
 lake build bench && ./.lake/build/bin/bench
 ```
 
-Last refreshed against `f8f7a10` plus the `address` fix below.  Re-run the
-whole bench when you touch a codec path, not just the row you aimed at — that
-regression went unrecorded for two releases.
+Last refreshed against `2c533b8` (Lean v4.37.0, M4 Max).  Re-run the whole
+bench when you touch a codec path, not just the row you aimed at — the
+`address` regression below went unrecorded for two releases.
 
 **Compiled only.** The builder rests on the `@[extern]` `ByteArray.push` and
 `ByteArray.emptyWithCapacity`, so an interpreted run (`lake env lean --run
@@ -28,11 +28,11 @@ constructor and `run` fills a pre-sized `ByteArray` in one pass.
 
 | shape | `Spec.encode` + `toByteArray` | `Spec.encodeByteArray` | speedup |
 |---|---|---|---|
-| `bytes[]`, 500 × 256 B | 2065 µs | 388 µs | 5.3× |
-| `bytes[]`, 2000 × 256 B | 8202 µs | 1605 µs | 5.1× |
-| `uint256[]`, 1000 full-width words | 956 µs | 503 µs | 1.9× |
-| nested tuples, depth 50 | 1682 µs | 44 µs | 38× |
-| nested tuples, depth 200 | 24768 µs | 178 µs | 139× |
+| `bytes[]`, 500 × 256 B | 1590 µs | 344 µs | 4.6× |
+| `bytes[]`, 2000 × 256 B | 6630 µs | 1433 µs | 4.6× |
+| `uint256[]`, 1000 full-width words | 772 µs | 414 µs | 1.9× |
+| nested tuples, depth 50 | 1458 µs | 40 µs | 36× |
+| nested tuples, depth 200 | 19834 µs | 150 µs | 132× |
 
 The flat rows show the constant factor; the nested rows show the asymptotics —
 quadratic against linear, so the gap widens with depth.
@@ -44,9 +44,9 @@ builder, on packed `ValBA` payloads:
 
 | shape | `Spec.encodeByteArray` | `encode` | speedup |
 |---|---|---|---|
-| `bytes[]`, 500 × 256 B | 384 µs | 21 µs | 18× |
-| `bytes[]`, 2000 × 256 B | 1553 µs | 83 µs | 19× |
-| `bytes[]`, 2000 × 100 B (unaligned) | 845 µs | 89 µs | 9.5× |
+| `bytes[]`, 500 × 256 B | 344 µs | 15 µs | 23× |
+| `bytes[]`, 2000 × 256 B | 1358 µs | 63 µs | 22× |
+| `bytes[]`, 2000 × 100 B (unaligned) | 724 µs | 70 µs | 10× |
 
 Part of that gap is the payload type — the specification's payloads are
 `List UInt8` — and the rest is the tree: `putBA` builds a `Part`, two
@@ -67,37 +67,29 @@ layout as two *offsets* into one shared `ByteArray`, reading words with an
 indexed read and materialising only the payloads that a `bytes`/`string`/
 `bytesN` value actually is. Decoding a `bytes[]`:
 
-    500 elements  (160KB)   3370 ->  968 us    3.5x
-    2000 elements (640KB)  13635 -> 3907 us    3.5x
+    500 elements  (160KB)   3050 ->  758 us    4.0x
+    2000 elements (640KB)  12459 -> 3020 us    4.1x
 
 ## Compiled codecs against generic ones
 
 `abi_codec` emits a codec specialised to one type. Compilation removes the
 *layout* overhead and nothing else — the `Ty` match per value, the `isStatic`
-test per component and per array element, the `List Part` a tuple or array
-allocates, and the three walks `putParts` makes over it — so the win depends
-on how expensive the words themselves are.
+test per component and per array element — so the win depends on how much
+layout there was to remove.
 
-Encoding, medians of three runs:
+Encoding does not pay: the machine `abi_codec` emits assembles a `Builder`,
+and the streaming encoder beats it by up to 3.6×. Medians of ten runs, the
+faster side in bold:
 
-| shape | `encode` | compiled | |
-|---|---|---|---|
-| `(bool × 8)` | 201 ns | **176 ns** | 1.14× faster |
-| `(address, uint256)` — one call's arguments | **73 ns** | 285 ns | 3.9× slower |
-| `(address, uint256, bytes)` | **228 ns** | 382 ns | 1.68× slower |
-| `bool[]`, 100 elements | **1.49 µs** | 2.54 µs | 1.71× slower |
-| `uint256[]`, 100 full-width words | **1.48 µs** | 3.83 µs | 2.59× slower |
-| `(uint256, bool)[]`, 100 elements | **5.81 µs** | 8.04 µs | 1.38× slower |
-| `bytes[]`, 100 × 256 B | **3.68 µs** | 11.13 µs | 3.02× slower |
-
-**Compilation mostly no longer pays on the encode side.** It removes the
-*layout* overhead — the `Ty` match per value, the `isStatic` test per
-component, the `List Part` a tuple or array allocates — which is what the
-streaming encoder removed for every type at once, and `abi_codec` still
-assembles a `Builder`. The gap tracks how much layout there was: widest on
-`bytes[]`, and reversed only on `(bool × 8)`, which has almost none and where
-the compiled codec's straight-line head section edges ahead.  The two
-`address` rows are the section below, not a layout effect.
+| shape | `encode` | compiled |
+|---|---|---|
+| `(bool × 8)` | **126 ns** | 164 ns |
+| `(address, uint256)` — one call's arguments | **67 ns** | 90 ns |
+| `(address, uint256, bytes)` | 188 ns | 188 ns |
+| `bool[]`, 100 elements | **556 ns** | 2.00 µs |
+| `uint256[]`, 100 full-width words | **1.49 µs** | 3.28 µs |
+| `(uint256, bool)[]`, 100 elements | **4.59 µs** | 6.75 µs |
+| `bytes[]`, 100 × 256 B | **2.99 µs** | 10.38 µs |
 
 ### `address`: regressed at #45, fixed here
 
@@ -115,31 +107,30 @@ already held by way of a bignum. Against a build of #45's parent:
 bytes then the address, so encoding is a `pushZeros32` and an append, decoding
 a zero check and one `extract`.
 
-Still open: the compiled encoder builds through `putAddress` (285 ns above vs
-the generic 73), and #46 left `address[]` unfused because this allocation
-dwarfed the match it would remove.
+Decoding was untouched by the streaming-encoder work and still pays on tuples:
 
-Decoding was untouched by the streaming-encoder work and still mostly pays:
+| shape | `decodeStrict` | compiled |
+|---|---|---|
+| `(bool × 8)` | 400 ns | **254 ns** |
+| `(uint256, bool)[]`, 100 elements | 13.36 µs | **9.42 µs** |
+| `(address, uint256)` | 128 ns | **94 ns** |
+| `bool[]`, 100 elements | 2.74 µs | 2.75 µs |
+| `uint256[]`, 100 full-width words | 2.62 µs | 2.59 µs |
+| `bytes[]`, 100 × 256 B | **5.99 µs** | 7.02 µs |
 
-| shape | `decodeStrict` | compiled | |
-|---|---|---|---|
-| `(bool × 8)` | 560 ns | **269 ns** | 2.08× faster |
-| `(uint256, bool)[]`, 100 elements | 20.31 µs | **11.08 µs** | 1.83× faster |
-| `(address, uint256)` | 174 ns | **111 ns** | 1.57× faster |
-| `bool[]`, 100 elements | 7.39 µs | **4.89 µs** | 1.51× faster |
-| `bytes[]`, 100 × 256 B | 10.28 µs | **7.99 µs** | 1.29× faster |
-| `uint256[]`, 100 full-width words | **3.03 µs** | 5.47 µs | 1.81× slower |
-
-The one loss is `uint256[]`, where the generic decoder has a fused `uint`
-array walk that the compiled one does not.
+The generic walker got faster on tuples (below), so compiling one gains less
+than it did; the compiled column did not get slower. Arrays of words are
+level: both sides run the same fused walk. The one loss is `bytes[]`: the
+generic decoder streams it (`decodeDynElems`), the compiled one binds per
+element.
 
 ## Where the time goes
 
 Every table above compares two ways of assembling the same bytes, so they
 measure *layout*. `Bench`'s word-codec section measures the bytes themselves,
 which for ordinary calldata is the larger half: addresses, token amounts and
-hashes are all full-width, and `uint256[]` costs ~20× per element what
-`bool[]` does through the very same layout.
+hashes are all full-width, and `uint256[]` costs 2.7× per element what
+`bool[]` does to encode, through the very same layout.
 
 An ABI word used to be a `Nat` — `UInt256` wrapped `BitVec 256` = `Fin (2 ^ 256)`,
 a heap GMP bignum above `2 ^ 63`, so every `n >>> 64` on the way out and every
@@ -149,17 +140,17 @@ limbs and no longer touches a bignum at any width. Per word:
 
 | | full width | value < 2^63 |
 |---|---|---|
-| write 32 big-endian bytes | 18 ns | 18 ns |
-| read 32 big-endian bytes | 772 ns | 22 ns |
+| write 32 big-endian bytes | 17 ns | 17 ns |
+| read 32 big-endian bytes | 659 ns | 20 ns |
 | read into limbs, `ba[i]!` | 16 ns | 16 ns |
 
 The write columns have converged and dropped: lean-binary writes a word at a
 known offset with its bounds proved rather than re-checked per byte, so the
-32 `ByteArray.push`es that cost 79 ns are gone. Reading is the row still to
+32 `ByteArray.push`es that cost 75 ns are gone. Reading is the row still to
 close — `Binary.decodeBEBytesFrom` accumulates into a `Nat`, so a full-width
-read is 46× a limb read, and even a small one is 6 ns above it.
+read is 41× a limb read, and even a small one is 4 ns above it.
 
-That 6 ns is collectable where the value is known small, which for the ABI is
+That 4 ns is collectable where the value is known small, which for the ABI is
 every length and offset word: `natAtBAFast` reads the four limbs and returns
 the low one when the top three are zero, falling back to the accumulation when
 they are not, swapped in by `@[csimp]`.
@@ -208,7 +199,8 @@ re-reads the size, re-checks the capacity and writes the size back. Measured:
 
 So: `growWord` advances the size once (one `copySlice` of a zero word) and
 `setBELimb` overwrites bytes with `set` — 24 zeros plus the low limb for a
-small word (`emitSmallWord`), four limbs for a wide one (`emitLargeWord`).
+small word (`emitSmallWord`), four limbs for a wide one (`UInt256.pushBE`,
+lean-binary's writer of the same shape).
 `bool` and the fused static-element arms no longer write a word where a
 constant one exists: `true`/`false` are two 32-byte constants (`acc ++ buf`,
 one `copySlice`), and `address[]` is fused like the other static-element arms
@@ -249,6 +241,7 @@ as a `@[specialize]`d parameter) and one serves the dynamic ones
 
 | row | before | after | |
 |---|---|---|---|
+| `decode uint256[]` 2000 | 173 µs | **66 µs** | 2.6× |
 | `decode bool[]` 2000 | 142.6 µs | **69.7 µs** | 2.05× |
 | `decode bytes32[]` 2000 | 160.3 µs | **80.3 µs** | 2.00× |
 | `decode address[]` 500 | 45.5 µs | **24.0 µs** | 1.90× |
@@ -258,18 +251,35 @@ as a `@[specialize]`d parameter) and one serves the dynamic ones
 What is left on those rows is one `extract` per element — the payload *is*
 the value, so the copy is the work.
 
-A dynamic (`bytes`/`string`) element threads three cursors — head, tail and
-frontier — through the shared `elemAt` step: the offset word must equal the
-frontier, the payload is read at the tail cursor by the same packed helper
-`decodeBAValFast` uses (`decodeBytesBAVal` / `decodeStringBAVal`), and head
-advances by 32 while tail and frontier advance by what the payload consumed.
-The reader returns `GetBA.Result` directly, so its run lemma is a plain option
-equality with no arithmetic on `32 * (k + 1)` and no nested-match transport.
+The reader must not build an `Option` the walk then matches: a `uint` reader
+that went through `wordAtBA` and `Option.map` cost 15% a word.
 
-The reader has to be `@[inline]` and must not be a partial application that
-builds an `Option` the walk then matches — a `readUintBA` that went through
-`wordAtBA` and `Option.map` cost 15% a word; the same shape without the extra
-`some` is level with the hand-written per-type walk it replaced.
+The walk is picked inside the walkers — `runElems` in the decoder's array
+clauses, `emitVals` and `emitDynRun` in the encoder's — so it applies to an
+array at any depth. It used to be picked from the *top-level* type, which
+fused `uint256[]` and not `(uint256[])`, the shape of every call's arguments:
+
+| | `T[]` | `(T[])` then | `(T[])` now |
+|---|---|---|---|
+| `decode uint256[]` 1000 | 24.9 µs | 68.6 µs | **25.1 µs** |
+| `decode bytes[]` 500 | 32.3 µs | 47.4 µs | **31.8 µs** |
+| `encode bytes32[]` 2000 | 11.2 µs | 20.4 µs | **10.8 µs** |
+| `encode bytes[]` 500 | 15.4 µs | 26.7 µs | **15.0 µs** |
+
+### A walker takes its cursors as arguments
+
+Written as `GetBA` values (`decodeElemBAVal t`, loops in `do`-notation) the
+generic walkers each compiled to a function *returning a closure*: an
+allocation and an indirect call per component. With the cursors as arguments:
+
+| row | before | after | |
+|---|---|---|---|
+| `decode (uint256, bool)[]` 1000 | 200.8 µs | **135.8 µs** | 1.48× |
+| `decode` a static 4-tuple | 304 ns | **227 ns** | 1.34× |
+| `decode nest/200` | 34.5 µs | **28.7 µs** | 1.20× |
+
+A tuple component still costs ~60 ns against ~26 for a fused array element:
+`isStatic` per component, and the `Option`, pair and `Result` each allocates.
 
 ### An `int` is a word
 
@@ -292,12 +302,8 @@ against this branch, same machine:
 | `decode int256[]` 1000, value `-1` | 1212 µs | **38.8 µs** | 31× |
 
 A `2 ^ k` with a **runtime** `k` is a loop, not a constant: check the limbs.
-
-The decode mirror: the generic walk costs ~eight allocations per element,
-`decodeStaticElems` reads a `uint256[]` word with a bounds check, a `UInt256`
-and a cons, swapped in by `@[csimp]` at the `decodeBAVal` boundary (a
-`mutual` block's bodies are compiled before any attribute placed after
-them). `decode uint256[]` 2000: 173 → 66 µs/op, 1.3× ahead of go-ethereum.
+And at width 256 check nothing — the range is every word: `decode int256[]`
+1000 went 36.2 → **25.6 µs**, level with `uint256[]`.
 
 ## Measured negatives
 
@@ -336,11 +342,24 @@ reasoned about.
   is `List`-indexed. And the word read spends 32 `lean_nat_add`s an element
   against these twelve: the arithmetic is in the indices, not the lengths.
 * **`USize` indices and `ByteArray.uget`** for those reads — 1.48× on a limb read,
-  and unreachable. Nothing takes a `Nat` offset to a `USize` one soundly:
-  `USize.toNat_ofNat` gives `n % 2 ^ System.Platform.numBits`, `usize` truncates
-  with no lemma back, and `a.size < USize.size` is unprovable. Core justifies
-  `uget` in prose, as a runtime invariant; taking it costs an assumption in the
-  public API.
+  and not reachable without a run-time guard. Nothing takes a `Nat` offset to a
+  `USize` one soundly: `USize.toNat_ofNat` gives `n % 2 ^ System.Platform.numBits`,
+  `usize` truncates with no lemma back, and `a.size < USize.size` is unprovable.
+  lean-binary's `pushBEFast` does take that route for *writes*, behind
+  `acc.size + 32 < noWrapLimit` with the `Nat` path as the fallback; the same
+  guard on the read side is untried.
+* **An element count on the size-tree node** (a third field on `SizeT`): +4.6%
+  instructions on `encode nest/200`. A two-field node is the size of a list
+  cell and the writer reuses each one it consumes; with three the writers
+  borrow the tree instead and allocate a cons per tuple. The count comes off
+  the node's total; walking the list for it cost up to a fifth of `encode
+  bool[]`.
+* **`emitValsWith (emitPrim t)` as `emitVals`' per-type arms**: the compiler
+  merges them into one loop that switches on the type per element — `encode
+  bool[]` 2000, 10.6 → 12.3 µs. Each arm spells its step out.
+* **A call in `emitUintWord`'s cold branch**: not a tail call, so the hot branch
+  takes the stack frame too — +3.2% instructions on `encode bytes[]`. The
+  branch is its own definition, `emitWordOfNat`.
 
 * **`putUint` as a `word` leaf**, like `putWord`: `bytes[]` +5%, `bool[]`
   +37%. For a *small* word the chunk path was already cheap — one

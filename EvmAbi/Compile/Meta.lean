@@ -344,29 +344,33 @@ def elemReader (t : Ty) (dp : Term) : TermElabM (Term × Term) := do
     return (← `(EvmAbi.Compile.Decode.elemDyn),
       ← `(EvmAbi.Compile.Decode.elemDyn_eq (by decide) $dp))
 
-/-- The pair-free reader for a static primitive leaf, when one exists, with
-the element-step lemma that justifies replacing `decodeElemBAVal`. -/
+/-- The pair-free reader for a static primitive leaf, when one exists, with the
+proof that it is the decoder's clause — what `readerGetBA_eq` asks for. -/
 def directReader? (t : Ty) : TermElabM (Option (Term × Term)) := do
   match t with
   | .uint m =>
       if 256 ≤ m.bits then
         return some (← `(EvmAbi.Codec.ByteArray.readUintBAWide $(quote m.bytes) (by decide)),
-          ← `(EvmAbi.Compile.Decode.readerGetBA_uint_wide $(quote m.bytes) (by decide)))
+          ← `(EvmAbi.Codec.ByteArray.leaf_uint_wide $(quote m.bytes) (by decide)))
       else
         return some (← `(EvmAbi.Codec.ByteArray.readUintBANarrow $(quote m.bytes)),
-          ← `(EvmAbi.Compile.Decode.readerGetBA_uint_narrow $(quote m.bytes) (by decide)))
+          ← `(EvmAbi.Codec.ByteArray.leaf_uint_narrow $(quote m.bytes) (by decide)))
   | .int m =>
-      return some (← `(EvmAbi.Codec.ByteArray.readIntBA $(quote m.bytes)),
-        ← `(EvmAbi.Compile.Decode.readerGetBA_int $(quote m.bytes)))
+      if 256 ≤ m.bits then
+        return some (← `(EvmAbi.Codec.ByteArray.readIntBAWide $(quote m.bytes) (by decide)),
+          ← `(EvmAbi.Codec.ByteArray.leaf_int_wide $(quote m.bytes) (by decide)))
+      else
+        return some (← `(EvmAbi.Codec.ByteArray.readIntBANarrow $(quote m.bytes)),
+          ← `(EvmAbi.Codec.ByteArray.leaf_int_narrow $(quote m.bytes) (by decide)))
   | .bool =>
       return some (← `(EvmAbi.Codec.ByteArray.readBoolBA),
-        ← `(EvmAbi.Compile.Decode.readerGetBA_bool))
+        ← `(EvmAbi.Compile.Decode.reads_bool))
   | .address =>
       return some (← `(EvmAbi.Codec.ByteArray.readAddressBA),
-        ← `(EvmAbi.Compile.Decode.readerGetBA_address))
+        ← `(EvmAbi.Compile.Decode.reads_address))
   | .bytesN m =>
       return some (← `(EvmAbi.Codec.ByteArray.readBytesNBA $(quote (m.idx.val + 1))),
-        ← `(EvmAbi.Compile.Decode.readerGetBA_bytesN $(quote (m.idx.val + 1))))
+        ← `(EvmAbi.Compile.Decode.reads_bytesN $(quote (m.idx.val + 1))))
   | _ => return none
 
 /-- Compile a decoder for one type: a definition (and its `Reads` theorem)
@@ -387,8 +391,9 @@ private partial def compileDec (root : Name) (trace : Bool) (t : Ty) (i : Nat)
       let (mk, erPf) ← liftTermElabM (elemReader e elemPf)
       let (loop, loopPf) ← liftTermElabM do
         match ← directReader? e with
-        | some (read, loopPf) =>
-            pure (← `(EvmAbi.Compile.Decode.readerGetBA $read), loopPf)
+        | some (read, readPf) =>
+            pure (← `(EvmAbi.Compile.Decode.readerGetBA $read),
+              ← `(EvmAbi.Compile.Decode.readerGetBA_eq (by decide) $readPf))
         | none =>
             if e.isStatic then
               pure (← `(EvmAbi.Compile.Decode.elemsStatic $elemRead),

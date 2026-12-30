@@ -14,9 +14,9 @@ The runtime decoder is not a second decoder.  `decodeBAVal` is *defined* as
 `Spec.decode` at the offset with the payloads materialised as `ByteArray`s
 (`ValBA.ofList`), so its agreement with the specification is the definition,
 and the theorems above it transport by rewrite.  The offset walker in the
-middle of the file (`decodeBAValFast`, plus `decodeStaticElems` for the static
-array fast path) is an implementation: `decodeBAVal_eq_fused` is the `@[csimp]`
-swap that makes compiled code run it, and the merged agreement family
+middle of the file (`decodeBAValFast`, whose array clauses pick a fused element
+walk through `runElems`) is an implementation: `decodeBAVal_eq_fast` is the
+`@[csimp]` swap that makes compiled code run it, and the merged agreement family
 (`decodeBAValFast_eq_spec` with its `GetBA` companions) is the proof that it
 computes the definition — one family, against the specification directly,
 rather than a hand-written list-level decoder plus two transports.
@@ -38,70 +38,19 @@ open EvmAbi.Spec
 
 /-! ## windows
 
-The payload primitives need their bytes as a list — that is what a
-`bytes`/`string`/`bytesN` value *is* — but only their own bytes, not the
-buffer's.  `windowList` extracts exactly the window. -/
+The list-valued primitives in this file are *statements*: a window of the
+buffer read as a list at an offset, which the packed readers are proved
+against.  Nothing compiled calls them — the readers that run return the
+window packed (`windowBA`). -/
 
-/-- Walk `i` down from `stop` to `off`, consing `ba[i-1]!` onto `acc`: the
-result is `[ba[off], …, ba[stop-1]] ++ acc`.  Every read is in bounds
-because the caller passes `stop ≤ ba.size`. -/
-def windowList.loop (ba : ByteArray) (off : Nat) (i : Nat) (acc : List UInt8) : List UInt8 :=
-  if i > off then windowList.loop ba off (i - 1) (ba[i - 1]! :: acc) else acc
-termination_by i
-
-/-- The `len` bytes at `off`, as a list, without converting the rest of the
-buffer.  The window is walked by index — `ba[i]!` — so no boxed-array
-intermediate is built: the list is the only allocation.
-
-The end is clamped to the buffer.  That is not just tidiness: `len` comes
-off the wire — it is a length word an attacker chooses — and a window that
-ran past the buffer would index out of bounds.  `take` clamps on the list
-side, so the specification is unchanged. -/
+/-- The `len` bytes at `off`, as a list: what `windowBA` denotes.  `take`
+clamps to the buffer on the list side, as the packed window clamps its
+`extract`. -/
 def windowList (ba : ByteArray) (off len : Nat) : List UInt8 :=
-  windowList.loop ba off (min (off + len) ba.size) []
-
-/-- The loop accumulates exactly the window: `[ba[off], …, ba[i-1]] ++ acc`.
-The `stop` bound is carried so every `ba[j]!` read is in bounds. -/
-theorem windowList.loop_eq (ba : ByteArray) (off : Nat) (stop : Nat)
-    (hstop : stop ≤ ba.size) :
-    ∀ (i : Nat) (_hi : i ≤ stop) (acc : List UInt8),
-      windowList.loop ba off i acc = (ba.data.toList.drop off).take (i - off) ++ acc := by
-  intro i
-  induction i with
-  | zero =>
-      intro hi acc
-      unfold windowList.loop
-      simp
-  | succ i ih =>
-      intro hi acc
-      by_cases h : i + 1 > off
-      · have hi' : i ≤ stop := by omega
-        have hi_off : i + 1 - off = (i - off) + 1 := by omega
-        have hlt : i - off < (ba.data.toList.drop off).length := by
-          rw [List.length_drop, ← ByteArray.size_eq_toList_length]
-          omega
-        have hb : i < ba.size := by omega
-        have hlen : ba.data.toList.length = ba.size := (ByteArray.size_eq_toList_length ba).symm
-        have hget : ba[i]! = (ba.data.toList.drop off)[i - off] := by
-          rw [getElem!_pos ba i hb, List.getElem_drop (i := off) (j := i - off) (h := hlt)]
-          change ba.data.toList[i]'(by omega) = ba.data.toList[off + (i - off)]'(by omega)
-          congr 1
-          omega
-        unfold windowList.loop
-        simp [h, hi_off]
-        rw [ih hi' (ba[i]! :: acc)]
-        rw [List.take_succ_eq_append_getElem hlt]
-        simp [hget]
-      · have hoff : i + 1 ≤ off := by omega
-        grind [windowList.loop, Nat.sub_eq_zero_of_le hoff]
+  (ba.data.toList.drop off).take len
 
 @[simp] theorem windowList_eq (ba : ByteArray) (off len : Nat) :
-    windowList ba off len = (ba.data.toList.drop off).take len := by
-  rw [windowList]
-  have hstop : min (off + len) ba.size ≤ ba.size := Nat.min_le_right _ _
-  rw [windowList.loop_eq ba off (min (off + len) ba.size) hstop _ (Nat.le_refl _) [],
-    List.append_nil]
-  grind [List.take_of_length_le, List.length_drop, ByteArray.size_eq_toList_length]
+    windowList ba off len = (ba.data.toList.drop off).take len := rfl
 
 /-- Dropping to `off` and then to `k` more is dropping to `off + k`. -/
 theorem drop_drop_ba (ba : ByteArray) (off k : Nat) :
@@ -218,12 +167,11 @@ theorem decodeBytesNBA_eq (n : Nat) (ba : ByteArray) (off : Nat) :
     decodeBytesNBA n ba off = decodeBytesN n (ba.data.toList.drop off) := by
   simp only [decodeBytesNBA, windowList_eq, decodeBytesN, List.take_take, Nat.min_self]
 
-/-- Dynamic `bytes` at an offset: the length word, then the payload as a
-window.  Neither check builds a list — the length check is arithmetic (a
-clamped window at `off + 32` has exactly `len` bytes iff
-`min len (ba.size - (off + 32)) = len`) and the padding check is
-`allZerosBA`'s index walk — so the only list constructed is the payload,
-which is the value. -/
+/-- Dynamic `bytes` at an offset, list-valued: the length word, then the
+payload as a window.  The length check is arithmetic (a clamped window at
+`off + 32` has exactly `len` bytes iff `min len (ba.size - (off + 32)) = len`)
+and the padding check is `allZerosBA`, exactly as in the packed reader
+`decodeBytesPrefixBAVal`, so the two differ only in the payload. -/
 def decodeBytesPrefixBA (ba : ByteArray) (off : Nat) : Option (List UInt8 × Nat) :=
   (natAtBA ba off).bind fun len =>
     let pad := (32 - len % 32) % 32
@@ -239,11 +187,10 @@ theorem decodeBytesPrefixBA_eq (ba : ByteArray) (off : Nat) :
 
 /-! ## the `ValBA` payloads
 
-The runtime value family (`EvmAbi.ValBA`) decodes with `ByteArray`
-payloads: the list walkers above convert a window into a cons list per
-payload; these return the window itself, one `extract` (a memcpy) per
-payload.  Each definition is the `…BA` counterpart under
-`ValBA.toList`-shaped maps, so nothing is reproved. -/
+The reads that run.  A payload is the window itself, one `extract` (a memcpy)
+instead of a cons list, and each `read*BA` is the only definition of its type's
+one-word read: the walker's clause, the fused element walk and the compiled
+decoder's leaf all call it.  Each denotes its `…BA` counterpart above. -/
 
 /-- The `len` bytes at `off`, as a packed `ByteArray` — the `windowList`
 analog for `ValBA` payloads.  Clamped exactly like `windowList`; the
@@ -282,17 +229,6 @@ theorem decodeBytesPrefixBAVal_eq (ba : ByteArray) (off : Nat) :
   rw [decodeBytesPrefixBAVal, decodeBytesPrefixBA]
   cases natAtBA ba off <;> simp [windowBA_data_toList]
 
-/-- `bytesN` at an offset, list-free: the payload word is at most 32 bytes,
-so every check is arithmetic — the word must be present
-(`off + 32 ≤ ba.size`), the payload must fit (`n ≤ 32`), and the rest of
-the word must be zero padding — and the payload comes back as one packed
-`extract`, exactly like `decodeBytesPrefixBAVal`. -/
-def decodeBytesNBAVal (n : Nat) (ba : ByteArray) (off : Nat) : Option ByteArray :=
-  if off + 32 ≤ ba.size ∧ n ≤ 32 ∧
-     allZerosBA ba (off + n) (32 - n) then
-    some (windowBA ba off n)
-  else none
-
 /-- The spec's `decodeBytesN` on the clamped 32-byte window is the packed,
 list-free condition: the word is present (`off + 32 ≤ ba.size`), the
 payload fits (`n ≤ 32`), and the rest of the word is zero padding. -/
@@ -320,41 +256,28 @@ private theorem decodeBytesN_window_eq (n : Nat) (ba : ByteArray) (off : Nat) :
   rw [hW]
   grind [windowList_eq, Nat.min_eq_left]
 
-/-- The packed `bytesN` payload denotes the list one. -/
-theorem decodeBytesNBAVal_eq (n : Nat) (ba : ByteArray) (off : Nat) :
-    (decodeBytesNBAVal n ba off).map (fun w => w.data.toList) =
-      decodeBytesNBA n ba off := by
-  rw [decodeBytesNBAVal, decodeBytesNBA, decodeBytesN_window_eq]
-  split <;> simp [windowBA_data_toList]
+/-- One `bytesN`: the word is present and the rest of it is zero padding, which
+a full word has none of.  The payload is one packed `extract`. -/
+@[inline] def readBytesNBA (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.bytesN m)) :=
+  let n := m.bytes
+  if h : off + 32 ≤ ba.size ∧ (n == 32 || allZerosBA ba (off + n) (32 - n)) then
+    some ⟨windowBA ba off n, size_windowBA ba off n (by have : n ≤ 32 := m.bytes_le; omega)⟩
+  else none
 
-private theorem decodeBytesNBAVal_32 (ba : ByteArray) (off : Nat) :
-    decodeBytesNBAVal 32 ba off =
-      if _ : off + 32 ≤ ba.size then some (windowBA ba off 32) else none := by
-  unfold decodeBytesNBAVal
-  by_cases h : off + 32 ≤ ba.size
-  · have hz : allZerosBA ba (off + 32) (32 - 32) = true := by
-      rw [allZerosBA_eq]
-      simp [windowList_eq]
-    simp [h, hz]
-  · simp [h]
+theorem readBytesNBA_eq (m : Width) (ba : ByteArray) (off : Nat) :
+    (readBytesNBA m ba off).map (fun v => v.val.data.toList) = decodeBytesNBA m.bytes ba off := by
+  have hle := m.bytes_le
+  have hfull : m.bytes = 32 → allZerosBA ba (off + m.bytes) (32 - m.bytes) = true := fun h => by
+    rw [allZerosBA_eq, h]; rfl
+  rw [decodeBytesNBA, decodeBytesN_window_eq]
+  grind [readBytesNBA, windowBA_data_toList]
 
-private theorem decodeBytesNBAVal_bytes_eq_32 {m : Width} (hb : m.bytes = 32)
-    (ba : ByteArray) (off : Nat) :
-    decodeBytesNBAVal m.bytes ba off =
-      if _ : off + 32 ≤ ba.size then some (windowBA ba off 32) else none := by
-  rw [hb]
-  exact decodeBytesNBAVal_32 ba off
-
-/-- `address` as a packed payload: the twelve leading bytes of the word must
-be zero, and the address is the twenty that follow.
-
-The list decoder reads the word into a `Nat` and re-expands it with
-`encodeBEU 20`, to recover bytes the buffer already held.
-`decodeAddress_eq_window` says both of its steps are statements about those
-bytes, so this is a zero check and one `extract`. -/
-def decodeAddressBAVal (ba : ByteArray) (off : Nat) : Option ByteArray :=
-  if off + 32 ≤ ba.size ∧ allZerosBA ba off 12 then
-    some (windowBA ba (off + 12) 20)
+/-- One `address`: the twelve leading bytes of the word must be zero, and the
+address is the twenty that follow.  By `decodeAddress_eq_window` that is all the
+list decoder's round trip through a `Nat` says of them. -/
+@[inline] def readAddressBA (ba : ByteArray) (off : Nat) : Option (ValBA .address) :=
+  if h : off + 32 ≤ ba.size ∧ allZerosBA ba off 12 then
+    some ⟨windowBA ba (off + 12) 20, size_windowBA ba (off + 12) 20 (by omega)⟩
   else none
 
 /-- The spec's `decodeAddress` on the clamped window is the packed, list-free
@@ -380,65 +303,80 @@ private theorem decodeAddressBA_window_eq (ba : ByteArray) (off : Nat) :
         ite_eq_right (fun h => h2 h.2)]
   · rw [ite_eq_right (fun h => h1 (hlen.mp h.1)), ite_eq_right (fun h => h1 h.1)]
 
-/-- The packed `address` payload denotes the list one. -/
-theorem decodeAddressBAVal_eq (ba : ByteArray) (off : Nat) :
-    (decodeAddressBAVal ba off).map (fun w => w.data.toList) =
-      decodeAddressBA ba off := by
-  rw [decodeAddressBAVal, decodeAddressBA_window_eq]
-  split <;> simp [windowBA_data_toList]
+theorem readAddressBA_eq (ba : ByteArray) (off : Nat) :
+    (readAddressBA ba off).map (fun v => v.val.data.toList) = decodeAddressBA ba off := by
+  rw [decodeAddressBA_window_eq]
+  grind [readAddressBA, windowBA_data_toList]
 
-/-- One signed word: its limbs stay a word, and only the signed width check is
-performed.  The `Int` view is computed solely by `ValBA.toList` at the
-denotation boundary, so decoding allocates no bignum. -/
-@[inline] def readIntBA (m : Width) (ba : ByteArray) (off : Nat) :
+/-- One `bool`: a word that is exactly `0` or `1`. -/
+@[inline] def readBoolBA (ba : ByteArray) (off : Nat) : Option (ValBA .bool) := decodeBoolBA ba off
+
+/-- The word at `off`, if `ok` accepts it — whatever check `P` needs.  The limbs
+stay a word: only the denotation (`ValBA.toList`) builds a `Nat` or an `Int`. -/
+@[inline] def readWordBA {P : UInt256 → Prop} (ok : UInt256 → Bool) (hok : ∀ w, ok w = true → P w)
+    (ba : ByteArray) (off : Nat) : Option { w : UInt256 // P w } :=
+  if h : off + 32 ≤ ba.size then
+    let w := UInt256.ofBEByteArrayAt ba off h
+    if hw : ok w then some ⟨w, hok w hw⟩ else none
+  else none
+
+/-- One `uintM` at width 256, where every word is in range. -/
+@[inline] def readUintBAWide (m : Width) (hm : 256 ≤ m.bits) (ba : ByteArray) (off : Nat) :
+    Option (ValBA (.uint m)) :=
+  readWordBA (fun _ => true) (fun w _ => toNat_lt_two_pow_of_le w hm) ba off
+
+/-- One narrower `uintM`: the limb check. -/
+@[inline] def readUintBANarrow (m : Width) (ba : ByteArray) (off : Nat) :
+    Option (ValBA (.uint m)) :=
+  readWordBA (uintFits m) (fun w => (uintFits_true m w).mp) ba off
+
+/-- One `intM` at width 256, where every word is in range. -/
+@[inline] def readIntBAWide (m : Width) (hm : 256 ≤ m.bits) (ba : ByteArray) (off : Nat) :
     Option (ValBA (.int m)) :=
-  match wordAtBA ba off with
-  | none => none
-  | some w =>
-      if h : signedFits m w then
-        some ⟨w, (signedFits_true m w).mp h⟩
-      else none
+  readWordBA (fun _ => true) (fun w _ => toInt_bounds_of_le w hm) ba off
 
-/-- Read an `intM`: the word and its signed-width check. -/
-def decodeIntBAVal (m : Width) (ba : ByteArray) (off : Nat) :
-    Option (ValBA (.int m) × Nat) :=
-  match readIntBA m ba off with
+/-- One narrower `intM`: the signed limb check. -/
+@[inline] def readIntBANarrow (m : Width) (ba : ByteArray) (off : Nat) :
+    Option (ValBA (.int m)) :=
+  readWordBA (signedFits m) (fun w => (signedFits_true m w).mp) ba off
+
+/-- A one-word read as a decoder clause: the value, and the word it consumed. -/
+@[inline] def leaf {t : Ty} (read : ByteArray → Nat → Option (ValBA t)) (ba : ByteArray)
+    (off : Nat) : Option (ValBA t × Nat) :=
+  match read ba off with
   | some v => some (v, 32)
   | none => none
+
+/-- Read a `uintM`. -/
+def decodeUintBAVal (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.uint m) × Nat) :=
+  if hm : 256 ≤ m.bits then leaf (readUintBAWide m hm) ba off else leaf (readUintBANarrow m) ba off
+
+/-- Read an `intM`. -/
+def decodeIntBAVal (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.int m) × Nat) :=
+  if hm : 256 ≤ m.bits then leaf (readIntBAWide m hm) ba off else leaf (readIntBANarrow m) ba off
+
+theorem decodeUintBAVal_eq (m : Width) (ba : ByteArray) (off : Nat) :
+    (decodeUintBAVal m ba off).map (fun p => (ValBA.toList (.uint m) p.1, p.2)) =
+      (decode (.uint m) (ba.data.toList.drop off)).map (fun p => (p.1, p.2.1)) := by
+  rw [decode, ← decodeUintBA_eq, decodeUintBA, ← map_toNat_wordAtBA]
+  unfold decodeUintBAVal leaf readUintBAWide readUintBANarrow readWordBA wordAtBA
+  grind [ValBA.toList, toNat_lt_two_pow_of_le, uintFits_true]
 
 theorem decodeIntBAVal_eq (m : Width) (ba : ByteArray) (off : Nat) :
     (decodeIntBAVal m ba off).map (fun p => (ValBA.toList (.int m) p.1, p.2)) =
       (decode (.int m) (ba.data.toList.drop off)).map (fun p => (p.1, p.2.1)) := by
-  unfold decode decodeIntBAVal
-  rw [← decodeIntBA_eq ba off]
   have hmap : decodeIntBA ba off = (wordAtBA ba off).map UInt256.toInt := by
     rw [decodeIntBA, decodeUintBA, ← map_toNat_wordAtBA, Option.map_map]
-    simp only [Function.comp_def]
     rfl
-  rw [hmap]
-  cases hw : wordAtBA ba off with
-  | none =>
-      simp only [Option.map_none]
-      simp [readIntBA, hw]
-  | some w =>
-      simp only [Option.map_some]
-      by_cases hf : signedFits m w
-      · have hb := (signedFits_true m w).mp hf
-        rw [dite_eq_left hb]
-        simp [readIntBA, hw, hf, ValBA.toList]
-      · have hn : ¬ (-((2 ^ (m.bits - 1) : Nat) : Int) ≤ w.toInt ∧
-            w.toInt < ((2 ^ (m.bits - 1) : Nat) : Int)) := by
-          intro hr
-          exact hf ((signedFits_true m w).mpr hr)
-        rw [dite_eq_right hn]
-        simp [readIntBA, hw, hf]
+  rw [decode, ← decodeIntBA_eq, hmap]
+  unfold decodeIntBAVal leaf readIntBAWide readIntBANarrow readWordBA wordAtBA
+  grind [ValBA.toList, toInt_bounds_of_le, signedFits_true]
 
 /-! ## the `ValBA` decoder
 
-The same walk with `ValBA` values: payload-carrying clauses return
-packed windows, the rest are unchanged.  Every definition agrees with its
-`…BA` counterpart under the `ValBA.toList` maps below, so the capstones
-of the `List` decoder transport. -/
+The offset walker and what it is built from: the packed `bytes`/`string`
+readers, the fused element walks, then the walker itself.  The agreement
+family further down says it reads what `Spec.decode` reads. -/
 
 /-- The packed `bytes` payload at an offset, carrying its 64-bit bound. -/
 def decodeBytesBAVal (ba : ByteArray) (off : Nat) : Option (ValBA .bytes × Nat) :=
@@ -474,89 +412,238 @@ def decodeStringBAVal (ba : ByteArray) (off : Nat) : Option (ValBA .string × Na
       | none => none
   | none => none
 
+/-! ### the fused element walks
+
+The walker's own element loop costs ~eight allocations per element to read one
+word.  The walks here read the element and cons the value: `decodeStaticElems`
+for every one-word type (the `read`er is a `@[specialize]`d parameter) and
+`decodeDynElems` for `bytes`/`string`.  The walker's array clauses pick one
+through `runElems`, so an array is fused at any depth. -/
+
+/-- Read `k` consecutive static elements at the head cursor `ho`, one word
+each. -/
+@[specialize] def decodeStaticElems {t : Ty}
+    (read : ByteArray → Nat → Option (ValBA t)) (ba : ByteArray) :
+    (k ho : Nat) → Option { vs : List (ValBA t) // vs.length = k }
+  | 0, _ => some ⟨[], rfl⟩
+  | k + 1, ho =>
+      match read ba ho with
+      | some v =>
+          match decodeStaticElems read ba k (ho + 32) with
+          | some ⟨vs, hl⟩ => some ⟨v :: vs, by simp [hl]⟩
+          | none => none
+      | none => none
+
+/-- `k` static elements as the walker's loop reports them: `decodeStaticElems`'
+values, the head advanced by a word each. -/
+@[inline] def staticRun {t : Ty} (read : ByteArray → Nat → Option (ValBA t))
+    (ba : ByteArray) (k ho to E : Nat) :
+    Option (GetBA.Result { vs : List (ValBA t) // vs.length = k }) :=
+  match decodeStaticElems read ba k ho with
+  | some vs => some ⟨vs, ho + 32 * k, to, E⟩
+  | none => none
+
+/-! #### dynamic payloads
+
+A `bytes`/`string` element is an offset word plus a payload at the tail cursor,
+so its walk threads three cursors instead of one — but the element read is the
+packed-payload helper the walker's leaf clause calls (`decodeBytesBAVal` /
+`decodeStringBAVal`), bound proof included.  The step (`elemAt`) returns a
+`GetBA.Result` because the walker's step does, which makes the run lemma an
+equality of options with no arithmetic. -/
+
+/-- One dynamic component: its head word must equal the tail frontier `E`, and
+the value itself is read at the tail cursor `to`.  The head advances by the
+word alone; tail and frontier advance by the bytes the value consumed. -/
+@[inline] def elemAt {t : Ty} (read : ByteArray → Nat → Option (ValBA t × Nat))
+    (ba : ByteArray) (ho to E : Nat) : Option (GetBA.Result (ValBA t)) :=
+  match natAtBA ba ho with
+  | none => none
+  | some o =>
+      if o = E then
+        match read ba to with
+        | some (v, n) => some ⟨v, ho + 32, to + n, E + n⟩
+        | none => none
+      else none
+
+/-- Read `k` consecutive dynamic elements at the head cursor `ho`, the tail
+cursor `to` and the frontier `E`; returns the list and the three cursors the
+run reached. -/
+@[specialize] def decodeDynElems {t : Ty}
+    (read : ByteArray → Nat → Option (ValBA t × Nat)) (ba : ByteArray) :
+    (k : Nat) → (ho to E : Nat) →
+      Option (GetBA.Result { vs : List (ValBA t) // vs.length = k })
+  | 0, ho, to, E => some ⟨⟨[], rfl⟩, ho, to, E⟩
+  | k + 1, ho, to, E =>
+      match elemAt read ba ho to E with
+      | none => none
+      | some r =>
+          match decodeDynElems read ba k r.head r.tails r.frontier with
+          | none => none
+          | some s =>
+              some ⟨⟨r.val :: s.val.val, by simp [s.val.property]⟩,
+                s.head, s.tails, s.frontier⟩
+
+/-- The elements of an array clause: the fused walk for the element type where
+there is one, the walker's loop (`generic`) otherwise.  `@[inline]`, so the
+`Ty` match is resolved in the clause, once per array, and `generic` is a
+direct call. -/
+@[inline] def runElems (t : Ty) (k : Nat)
+    (generic : ByteArray → Nat → Nat → Nat →
+      Option (GetBA.Result { vs : List (ValBA t) // vs.length = k }))
+    (ba : ByteArray) (ho to E : Nat) :
+    Option (GetBA.Result { vs : List (ValBA t) // vs.length = k }) :=
+  match t, generic with
+  | .uint m, _ =>
+      if hm : 256 ≤ m.bits then staticRun (readUintBAWide m hm) ba k ho to E
+      else staticRun (readUintBANarrow m) ba k ho to E
+  | .int m, _ =>
+      if hm : 256 ≤ m.bits then staticRun (readIntBAWide m hm) ba k ho to E
+      else staticRun (readIntBANarrow m) ba k ho to E
+  | .bool, _ => staticRun (t := .bool) readBoolBA ba k ho to E
+  | .address, _ => staticRun readAddressBA ba k ho to E
+  | .bytesN m, _ => staticRun (readBytesNBA m) ba k ho to E
+  | .bytes, _ => decodeDynElems decodeBytesBAVal ba k ho to E
+  | .string, _ => decodeDynElems decodeStringBAVal ba k ho to E
+  | _, g => g ba ho to E
+
+/-! ### the walker
+
+Every sibling takes the buffer and the cursors as arguments: a `GetBA`-valued
+definition would compile to a function returning a closure.  The `GetBA` forms
+after the block are defined from these, and are what the theorems are stated
+over. -/
+
 mutual
 /-- **Canonical decoder over a `ByteArray`, `ValBA` values**: reads one
 canonical value of type `t` at offset `off`. -/
 def decodeBAValFast : (t : Ty) → ByteArray → Nat → Option (ValBA t × Nat)
-  | .uint m, ba, off => match wordAtBA ba off with
-      | some w =>
-          -- At `m.bits = 256`, and any wider, the bound holds of every word.
-          -- Below it, check the limbs instead of rebuilding `toNat`.
-          if hm : 256 ≤ m.bits then
-            some (⟨w, toNat_lt_two_pow_of_le w hm⟩, 32)
-          else if hfit : uintFits m w then
-            some (⟨w, (uintFits_true m w).mp hfit⟩, 32)
-          else none
-      | none => none
+  | .uint m, ba, off => decodeUintBAVal m ba off
   | .int m, ba, off => decodeIntBAVal m ba off
-  | .bool, ba, off => match decodeBoolBA ba off with
-      | some b => some (b, 32)
-      | none => none
-  | .address, ba, off => match decodeAddressBAVal ba off with
-      | some bs => if h : bs.size = 20 then some (⟨bs, h⟩, 32) else none
-      | none => none
-  | .bytesN m, ba, off => match decodeBytesNBAVal m.bytes ba off with
-      | some bs => if h : bs.size = m.bytes then some (⟨bs, h⟩, 32) else none
-      | none => none
+  | .bool, ba, off => leaf (t := .bool) readBoolBA ba off
+  | .address, ba, off => leaf readAddressBA ba off
+  | .bytesN m, ba, off => leaf (readBytesNBA m) ba off
   | .bytes, ba, off => decodeBytesBAVal ba off
   | .string, ba, off => decodeStringBAVal ba off
   | .array t, ba, off =>
       match natAtBA ba off with
       | none => none
       | some k => if hb : k < 2 ^ 64 then
-          match (decodeElemsBAVal t k).run ba (off + 32) (off + 32 + k * t.headSize)
-              (k * t.headSize) with
+          match runElems t k (decodeElemsRun t k) ba (off + 32)
+              (off + 32 + k * t.headSize) (k * t.headSize) with
           | some r => some (⟨r.val.val, by rw [r.val.property]; exact hb⟩, 32 + r.frontier)
           | none => none
         else none
   | .fixedArray t n _, ba, off =>
-      match (decodeElemsBAVal t n).run ba off (off + n * t.headSize) (n * t.headSize) with
+      match runElems t n (decodeElemsRun t n) ba off (off + n * t.headSize)
+          (n * t.headSize) with
       | some r => some (r.val, r.frontier)
       | none => none
   | .tuple head tail, ba, off =>
       let hsz := head.headSize + headSizeSum tail
-      match (decodeElemBAVal head).run ba off (off + hsz) hsz with
+      match decodeElemRun head ba off (off + hsz) hsz with
       | none => none
       | some r =>
-          match (decodeTupleBAVal tail).run ba r.head r.tails r.frontier with
+          match decodeTupleRun tail ba r.head r.tails r.frontier with
           | none => none
           | some s => some ((r.val, s.val), s.frontier)
 termination_by t => (sizeOf t, 0)
 
-/-- Read one component at its head slot, `ValBA` values. -/
-def decodeElemBAVal (t : Ty) : GetBA (ValBA t) := ⟨fun ba ho to E =>
+/-- Read one component at its head slot: inline if it is static, behind an
+offset word that must equal the frontier if it is not. -/
+def decodeElemRun (t : Ty) (ba : ByteArray) (ho to E : Nat) :
+    Option (GetBA.Result (ValBA t)) :=
   match t.isStatic with
   | true => match decodeBAValFast t ba ho with
       | some (v, n) => some ⟨v, ho + n, to, E⟩
       | none => none
-  | false => match natAtBA ba ho with
-      | none => none
-      | some o => if o = E then
-          match decodeBAValFast t ba to with
-          | some (v, n) => some ⟨v, ho + 32, to + n, E + n⟩
-          | none => none
-        else none⟩
+  | false => elemAt (decodeBAValFast t) ba ho to E
 termination_by (sizeOf t, 1)
+
+/-- Read `k` consecutive canonical elements. -/
+def decodeElemsRun (t : Ty) : (k : Nat) → ByteArray → Nat → Nat → Nat →
+    Option (GetBA.Result { vs : List (ValBA t) // vs.length = k })
+  | 0, _, ho, to, E => some ⟨⟨[], rfl⟩, ho, to, E⟩
+  | k + 1, ba, ho, to, E =>
+      match decodeElemRun t ba ho to E with
+      | none => none
+      | some r =>
+          match decodeElemsRun t k ba r.head r.tails r.frontier with
+          | none => none
+          | some s =>
+              some ⟨⟨r.val :: s.val.val, by simp [List.length_cons, s.val.property]⟩,
+                s.head, s.tails, s.frontier⟩
+termination_by k => (sizeOf t, k + 2)
+
+/-- Read a canonical tuple. -/
+def decodeTupleRun : (ts : List Ty) → ByteArray → Nat → Nat → Nat →
+    Option (GetBA.Result (TupleValBA ts))
+  | [], _, ho, to, E => some ⟨(), ho, to, E⟩
+  | t :: ts, ba, ho, to, E =>
+      match decodeElemRun t ba ho to E with
+      | none => none
+      | some r =>
+          match decodeTupleRun ts ba r.head r.tails r.frontier with
+          | none => none
+          | some s => some ⟨(r.val, s.val), s.head, s.tails, s.frontier⟩
+termination_by ts => (sizeOf ts, 2)
+end
+
+/-! ### the walkers as `GetBA` programs
+
+The form every theorem is stated in, with the equations of the `do` programs
+they denote: proofs unfold `decodeElemsBAVal_succ` / `decodeTupleBAVal_cons`. -/
+
+/-- Read one component at its head slot, `ValBA` values. -/
+def decodeElemBAVal (t : Ty) : GetBA (ValBA t) := ⟨decodeElemRun t⟩
 
 /-- Read `k` consecutive canonical elements, `ValBA` values. -/
 def decodeElemsBAVal (t : Ty) (k : Nat) : GetBA ({ vs : List (ValBA t) // vs.length = k }) :=
-  match k with
-  | 0 => pure ⟨[], rfl⟩
-  | k + 1 => do
-      let v ← decodeElemBAVal t
-      let ⟨vs, h⟩ ← decodeElemsBAVal t k
-      pure ⟨v :: vs, by simp [List.length_cons, h]⟩
-termination_by (sizeOf t, k + 2)
+  ⟨decodeElemsRun t k⟩
 
 /-- Read a canonical tuple, `ValBA` values. -/
-def decodeTupleBAVal : (ts : List Ty) → GetBA (TupleValBA ts)
-  | [] => pure ()
-  | t :: ts => do
+def decodeTupleBAVal (ts : List Ty) : GetBA (TupleValBA ts) := ⟨decodeTupleRun ts⟩
+
+@[simp] theorem decodeElemBAVal_run (t : Ty) (ba : ByteArray) (ho to E : Nat) :
+    (decodeElemBAVal t).run ba ho to E = decodeElemRun t ba ho to E := rfl
+
+@[simp] theorem decodeElemsBAVal_run (t : Ty) (k : Nat) (ba : ByteArray) (ho to E : Nat) :
+    (decodeElemsBAVal t k).run ba ho to E = decodeElemsRun t k ba ho to E := rfl
+
+@[simp] theorem decodeTupleBAVal_run (ts : List Ty) (ba : ByteArray) (ho to E : Nat) :
+    (decodeTupleBAVal ts).run ba ho to E = decodeTupleRun ts ba ho to E := rfl
+
+theorem decodeElemsBAVal_zero (t : Ty) : decodeElemsBAVal t 0 = pure ⟨[], rfl⟩ := by
+  apply GetBA.ext_run
+  funext ba ho to E
+  rw [decodeElemsBAVal_run, decodeElemsRun]
+  rfl
+
+theorem decodeElemsBAVal_succ (t : Ty) (k : Nat) :
+    decodeElemsBAVal t (k + 1) = (do
+      let v ← decodeElemBAVal t
+      let ⟨vs, h⟩ ← decodeElemsBAVal t k
+      pure ⟨v :: vs, by simp [List.length_cons, h]⟩) := by
+  apply GetBA.ext_run
+  funext ba ho to E
+  rw [decodeElemsBAVal_run, decodeElemsRun]
+  grind [GetBA.bind_run, GetBA.pure_run, decodeElemBAVal_run, decodeElemsBAVal_run]
+
+theorem decodeTupleBAVal_nil : decodeTupleBAVal [] = pure () := by
+  apply GetBA.ext_run
+  funext ba ho to E
+  rw [decodeTupleBAVal_run, decodeTupleRun]
+  rfl
+
+theorem decodeTupleBAVal_cons (t : Ty) (ts : List Ty) :
+    decodeTupleBAVal (t :: ts) = (do
       let v ← decodeElemBAVal t
       let vs ← decodeTupleBAVal ts
-      pure (v, vs)
-termination_by ts => (sizeOf ts, 2)
-end
+      pure (v, vs)) := by
+  apply GetBA.ext_run
+  funext ba ho to E
+  rw [decodeTupleBAVal_run, decodeTupleRun]
+  grind [GetBA.bind_run, GetBA.pure_run, decodeElemBAVal_run, decodeTupleBAVal_run]
 
 /-! ## agreement with the list decoder
 
@@ -626,20 +713,127 @@ theorem isCanonicalBA_eq (t : Ty) (ba : ByteArray) :
   rw [IsCanonicalBA, IsCanonical, decodeStrictBA_eq t ba]
 
 
-/-! ## the `ValBA` decoder agrees
+/-! ## the fused walks are the walker's loop
 
-Every `…BAVal` definition is its `…BA` counterpart under the
-`ValBA.toList` maps, so the `List` capstones transport to the runtime
-value family by one rewrite. -/
+A fused walk repeats a read that is the walker's own clause at that type, so it
+is the walker's loop (`decodeStaticElems_run`, `decodeDynElems_run`) and so is
+the dispatch (`runElems_eq`).  The array clauses are then restated with the loop
+in place (`decodeBAValFast_array`, `decodeBAValFast_fixedArray`), which is the
+form everything else uses. -/
 
-/- The `array` clause of the `ValBA` decoder matches its length word
-dependently, so neither scrutinee can be rewritten in place — the same
-device as `decodeBA_array_none`/`_pos` resolves it. -/
+/-- Static elements never touch the tail cursor or the frontier, so the run only
+advances the head — by 32 per word. -/
+theorem decodeStaticElems_run {t : Ty} (hs : t.isStatic = true)
+    {read : ByteArray → Nat → Option (ValBA t)}
+    (hread : ∀ ba off, leaf read ba off = decodeBAValFast t ba off) (ba : ByteArray) (k : Nat) :
+    ∀ ho to E, (decodeElemsBAVal t k).run ba ho to E = staticRun read ba k ho to E := by
+  induction k with
+  | zero => intro ho to E; simp [decodeElemsBAVal_zero, decodeStaticElems, staticRun]
+  | succ k ih =>
+      intro ho to E
+      rw [decodeElemsBAVal_succ]
+      simp only [GetBA.bind_run, decodeElemBAVal_run, decodeElemRun, hs, ← hread]
+      grind [ih (ho + 32) to E, GetBA.pure_run, decodeStaticElems, staticRun, leaf]
+
+/-- The dynamic walk: the same option, and the same three cursors. -/
+theorem decodeDynElems_run {t : Ty} (hs : t.isStatic = false)
+    {read : ByteArray → Nat → Option (ValBA t × Nat)}
+    (hread : ∀ ba off, read ba off = decodeBAValFast t ba off) (ba : ByteArray) (k : Nat) :
+    ∀ ho to E, (decodeElemsBAVal t k).run ba ho to E = decodeDynElems read ba k ho to E := by
+  have hstep : ∀ ho to E, decodeElemRun t ba ho to E = elemAt read ba ho to E := fun ho to E => by
+    rw [decodeElemRun, hs, funext fun ba => funext (hread ba)]
+  induction k with
+  | zero => intro ho to E; simp [decodeElemsBAVal_zero, decodeDynElems]
+  | succ k ih =>
+      intro ho to E
+      rw [decodeElemsBAVal_succ, decodeDynElems]
+      simp only [GetBA.bind_run, decodeElemBAVal_run, hstep, ih]
+      grind [GetBA.pure_run]
+
+/-! At a known width the `uint`/`int` clause is one reader. -/
+
+theorem leaf_uint_wide (m : Width) (hm : 256 ≤ m.bits) (ba : ByteArray) (off : Nat) :
+    leaf (readUintBAWide m hm) ba off = decodeBAValFast (.uint m) ba off := by
+  rw [decodeBAValFast, decodeUintBAVal, dite_eq_left hm]
+
+theorem leaf_uint_narrow (m : Width) (hn : ¬ 256 ≤ m.bits) (ba : ByteArray) (off : Nat) :
+    leaf (readUintBANarrow m) ba off = decodeBAValFast (.uint m) ba off := by
+  rw [decodeBAValFast, decodeUintBAVal, dite_eq_right hn]
+
+theorem leaf_int_wide (m : Width) (hm : 256 ≤ m.bits) (ba : ByteArray) (off : Nat) :
+    leaf (readIntBAWide m hm) ba off = decodeBAValFast (.int m) ba off := by
+  rw [decodeBAValFast, decodeIntBAVal, dite_eq_left hm]
+
+theorem leaf_int_narrow (m : Width) (hn : ¬ 256 ≤ m.bits) (ba : ByteArray) (off : Nat) :
+    leaf (readIntBANarrow m) ba off = decodeBAValFast (.int m) ba off := by
+  rw [decodeBAValFast, decodeIntBAVal, dite_eq_right hn]
+
+/-- **The dispatch is the walker's loop**: whichever walk `runElems` picks, it
+answers what `decodeElemsBAVal` answers. -/
+theorem runElems_eq (t : Ty) (k : Nat) (ba : ByteArray) (ho to E : Nat) :
+    runElems t k (decodeElemsRun t k) ba ho to E =
+      (decodeElemsBAVal t k).run ba ho to E := by
+  cases t with
+  | uint m =>
+      simp only [runElems]
+      split
+      · exact (decodeStaticElems_run rfl (leaf_uint_wide m ‹_›) ba k ho to E).symm
+      · exact (decodeStaticElems_run rfl (leaf_uint_narrow m ‹_›) ba k ho to E).symm
+  | int m =>
+      simp only [runElems]
+      split
+      · exact (decodeStaticElems_run rfl (leaf_int_wide m ‹_›) ba k ho to E).symm
+      · exact (decodeStaticElems_run rfl (leaf_int_narrow m ‹_›) ba k ho to E).symm
+  | bool | address | bytesN m =>
+      exact (decodeStaticElems_run rfl (fun _ _ => by rw [decodeBAValFast]) ba k ho to E).symm
+  | bytes | string =>
+      exact (decodeDynElems_run rfl (fun _ _ => by rw [decodeBAValFast]) ba k ho to E).symm
+  | array _ | fixedArray _ _ _ | tuple _ _ => rfl
+
+/-- The `array` clause, read with the walker's loop in place of the dispatch. -/
+theorem decodeBAValFast_array (t : Ty) (ba : ByteArray) (off : Nat) :
+    decodeBAValFast (.array t) ba off =
+      match natAtBA ba off with
+      | none => none
+      | some k => if hb : k < 2 ^ 64 then
+          match (decodeElemsBAVal t k).run ba (off + 32) (off + 32 + k * t.headSize)
+              (k * t.headSize) with
+          | some r => some (⟨r.val.val, by rw [r.val.property]; exact hb⟩, 32 + r.frontier)
+          | none => none
+        else none := by
+  rw [decodeBAValFast]
+  simp only [runElems_eq]
+
+/-- The `fixedArray` clause, likewise. -/
+theorem decodeBAValFast_fixedArray (t : Ty) (n : Nat) (hn : 0 < n) (ba : ByteArray)
+    (off : Nat) :
+    decodeBAValFast (.fixedArray t n hn) ba off =
+      match (decodeElemsBAVal t n).run ba off (off + n * t.headSize) (n * t.headSize) with
+      | some r => some (r.val, r.frontier)
+      | none => none := by
+  rw [decodeBAValFast, runElems_eq]
+
+/-- The `tuple` clause, read through the `GetBA` forms. -/
+theorem decodeBAValFast_tuple (head : Ty) (tail : List Ty) (ba : ByteArray) (off : Nat) :
+    decodeBAValFast (.tuple head tail) ba off =
+      match (decodeElemBAVal head).run ba off (off + (head.headSize + headSizeSum tail))
+          (head.headSize + headSizeSum tail) with
+      | none => none
+      | some r =>
+          match (decodeTupleBAVal tail).run ba r.head r.tails r.frontier with
+          | none => none
+          | some s => some ((r.val, s.val), s.frontier) := by
+  rw [decodeBAValFast]
+  rfl
+
+/- The `array` clause matches its length word dependently, so the scrutinee
+cannot be rewritten in place — the same device as `decode_array_none`/`_pos`
+resolves it once, against a known length word. -/
 
 private theorem decodeBAValFast_array_none {t : Ty} {ba : ByteArray} {off : Nat}
     (hk : natAtBA ba off = none) :
     decodeBAValFast (.array t) ba off = none := by
-  simp only [decodeBAValFast]
+  rw [decodeBAValFast_array]
   grind
 
 private theorem decodeBAValFast_array_pos {t : Ty} {ba : ByteArray} {off k : Nat}
@@ -649,14 +843,14 @@ private theorem decodeBAValFast_array_pos {t : Ty} {ba : ByteArray} {off k : Nat
           (k * t.headSize) with
       | some r => some (⟨r.val.val, by rw [r.val.property]; exact hb⟩, 32 + r.frontier)
       | none => none := by
-  simp only [decodeBAValFast]
+  rw [decodeBAValFast_array]
   grind
 
 /-- Above the length bound both decoders reject, so the agreement proofs
 dispose of that branch without touching the element walk. -/
 private theorem decodeBAValFast_array_big {t : Ty} {ba : ByteArray} {off k : Nat}
     (hk : natAtBA ba off = some k) (hb : ¬ k < 2 ^ 64) : decodeBAValFast (.array t) ba off = none := by
-  simp only [decodeBAValFast]
+  rw [decodeBAValFast_array]
   grind
 
 /-- `String.fromUTF8?` is injective on the same bytes: the packed window
@@ -687,600 +881,19 @@ private theorem fromUTF8?_none_ne_some_data {b : ByteArray} {l : List UInt8} {s 
     grind [ByteArray.data_inj, Array.toList_inj, List.toList_data_toByteArray]
   grind
 
-/-! ## the static-element array fast paths
-
-The generic walk costs ~eight allocations per element (`GetBA` bind,
-`Result`, `Option`, pair) to read one word; the fused walks below read the
-word per element and cons the value.  One walk serves every static element
-type — the element `read`er is the parameter and `@[specialize]` fixes it at
-each call site — and one `_run` lemma proves it against the generic walk,
-from each reader's element-step equation.  The `@[csimp]` swap sits on
-`decodeBAValFast` rather than `decodeElemsBAVal` because the `mutual` block's
-bodies are already compiled when any later attribute appears; nested arrays
-keep the generic walk for the same reason. -/
-
-/-- One `uintM` element at width 256: every word is in range by
-`toNat_lt_two_pow_of_le`. -/
-@[inline] def readUintBAWide (m : Width) (hm : 256 ≤ m.bits) (ba : ByteArray) (off : Nat) :
-    Option (ValBA (.uint m)) :=
-  if h : off + 32 ≤ ba.size then
-    some ⟨UInt256.ofBEByteArrayAt ba off h, toNat_lt_two_pow_of_le _ hm⟩
-  else none
-
-/-- One narrow `uintM` element: the limb check, with no width branch per
-element. -/
-@[inline] def readUintBANarrow (m : Width) (ba : ByteArray) (off : Nat) :
-    Option (ValBA (.uint m)) :=
-  if h : off + 32 ≤ ba.size then
-    let w := UInt256.ofBEByteArrayAt ba off h
-    if hfit : uintFits m w then
-      some ⟨w, (uintFits_true m w).mp hfit⟩
-    else none
-  else none
-
-/-- One `bool` element: a word that is exactly `0` or `1`. -/
-@[inline] def readBoolBA (ba : ByteArray) (off : Nat) : Option (ValBA .bool) := decodeBoolBA ba off
-
-/-- One `bytesN m` element.  A full word skips the padding check and the
-post-extract size test; narrower widths use the packed reader. -/
-@[inline] def readBytesNBA (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.bytesN m)) :=
-  if hb : m.bytes = 32 then
-    if h : off + 32 ≤ ba.size then
-      let bs := windowBA ba off 32
-      some ⟨bs, by
-        rw [show m.bytes = 32 from hb]
-        exact size_windowBA ba off 32 (by omega)⟩
-    else none
-  else
-    match decodeBytesNBAVal m.bytes ba off with
-    | some bs => if h : bs.size = m.bytes then some ⟨bs, h⟩ else none
-    | none => none
-
-/-- One `address` element: the zero prefix, one extract, and the 20-byte
-length proof from the extract itself. -/
-@[inline] def readAddressBA (ba : ByteArray) (off : Nat) : Option (ValBA .address) :=
-  if h : off + 32 ≤ ba.size ∧ allZerosBA ba off 12 then
-    let bs := windowBA ba (off + 12) 20
-    some ⟨bs, size_windowBA ba (off + 12) 20 (by omega)⟩
-  else none
-
-/-- Read `k` consecutive static elements at the head cursor `ho`, one word
-each. -/
-@[specialize] def decodeStaticElems {t : Ty}
-    (read : ByteArray → Nat → Option (ValBA t)) (ba : ByteArray) :
-    (k ho : Nat) → Option { vs : List (ValBA t) // vs.length = k }
-  | 0, _ => some ⟨[], rfl⟩
-  | k + 1, ho =>
-      match read ba ho with
-      | some v =>
-          match decodeStaticElems read ba k (ho + 32) with
-          | some ⟨vs, hl⟩ => some ⟨v :: vs, by simp [hl]⟩
-          | none => none
-      | none => none
-
-/-- The fused walk is the generic one.  Static elements never touch the tail
-cursor or the frontier, so the run only advances the head — by 32 per word. -/
-theorem decodeStaticElems_run {t : Ty} (read : ByteArray → Nat → Option (ValBA t))
-    (hstep : ∀ (ba : ByteArray) (ho to E : Nat), (decodeElemBAVal t).run ba ho to E =
-      match read ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none)
-    (ba : ByteArray) (k : Nat) :
-    ∀ ho to E, (decodeElemsBAVal t k).run ba ho to E =
-      match decodeStaticElems read ba k ho with
-      | some vs => some ⟨vs, ho + 32 * k, to, E⟩
-      | none => none := by
-  induction k with
-  | zero => intro ho to E; simp [decodeElemsBAVal, decodeStaticElems]
-  | succ k ih =>
-      intro ho to E
-      rw [decodeElemsBAVal, decodeStaticElems]
-      simp only [GetBA.bind_run, hstep]
-      grind [ih (ho + 32) to E, GetBA.pure_run, decodeStaticElems]
-
-/-- The wide `uint` element step: one word, head advanced by 32. -/
-theorem elemBAVal_uint_wide_run (m : Width) (hm : 256 ≤ m.bits) (ba : ByteArray)
-    (ho to E : Nat) : (decodeElemBAVal (.uint m)).run ba ho to E =
-      match readUintBAWide m hm ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none := by
-  unfold decodeElemBAVal readUintBAWide decodeBAValFast wordAtBA
-  simp only [Ty.isStatic]
-  by_cases h : ho + 32 ≤ ba.size
-  · simp only [dite_eq_left h, dite_eq_left hm]
-  · simp only [dite_eq_right h]
-
-/-- The narrow `uint` element step: one word, head advanced by 32. -/
-theorem elemBAVal_uint_narrow_run (m : Width) (hn : ¬ 256 ≤ m.bits) (ba : ByteArray)
-    (ho to E : Nat) : (decodeElemBAVal (.uint m)).run ba ho to E =
-      match readUintBANarrow m ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none := by
-  unfold decodeElemBAVal readUintBANarrow decodeBAValFast wordAtBA
-  simp only [Ty.isStatic]
-  by_cases h : ho + 32 ≤ ba.size
-  · simp only [dite_eq_left h, dite_eq_right hn]
-    by_cases hfit : uintFits m (UInt256.ofBEByteArrayAt ba ho h)
-    · simp only [dite_eq_left hfit]
-    · simp only [dite_eq_right hfit]
-  · simp only [dite_eq_right h]
-
-/-- The `int` element step: one word, head advanced by 32. -/
-theorem elemBAVal_int_run (m : Width) (ba : ByteArray)
-    (ho to E : Nat) : (decodeElemBAVal (.int m)).run ba ho to E =
-      match readIntBA m ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none := by
-  simp only [decodeElemBAVal, readIntBA, decodeBAValFast, decodeIntBAVal, Ty.isStatic]
-  cases _hw : wordAtBA ba ho with
-  | none => simp
-  | some w =>
-      by_cases hf : signedFits m w <;> simp [hf]
-
-/-- The `bool` element step. -/
-theorem elemBAVal_bool_run (ba : ByteArray) (ho to E : Nat) :
-    (decodeElemBAVal .bool).run ba ho to E =
-      match readBoolBA ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none := by
-  rw [decodeElemBAVal, readBoolBA]
-  grind [decodeBAValFast, decodeBoolBA, Ty.isStatic]
-
-/-- The `bytesN` element step. -/
-theorem elemBAVal_bytesN_run (m : Width) (ba : ByteArray) (ho to E : Nat) :
-    (decodeElemBAVal (.bytesN m)).run ba ho to E =
-      match readBytesNBA m ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none := by
-  rw [decodeElemBAVal]
-  simp only [Ty.isStatic, decodeBAValFast]
-  unfold readBytesNBA
-  by_cases hb : m.bytes = 32
-  · rw [decodeBytesNBAVal_bytes_eq_32 hb ba ho]
-    rw [dite_eq_left hb]
-    by_cases h : ho + 32 ≤ ba.size
-    · have hsz : (windowBA ba ho 32).size = 32 := size_windowBA ba ho 32 (by omega)
-      have hsz' : (windowBA ba ho 32).size = m.bytes := by rw [hb]; exact hsz
-      simp [h, hsz']
-    · simp [h]
-  · rw [dite_eq_right hb]
-    cases h : decodeBytesNBAVal m.bytes ba ho with
-    | none => rfl
-    | some bs =>
-        by_cases hs : bs.size = m.bytes <;> simp [hs]
-
-/-- The `address` element step. -/
-theorem elemBAVal_address_run (ba : ByteArray) (ho to E : Nat) :
-    (decodeElemBAVal .address).run ba ho to E =
-      match readAddressBA ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none := by
-  rw [decodeElemBAVal]
-  simp only [Ty.isStatic, decodeBAValFast]
-  unfold readAddressBA decodeAddressBAVal
-  by_cases h : ho + 32 ≤ ba.size ∧ allZerosBA ba ho 12 = true
-  · have hsz : (windowBA ba (ho + 12) 20).size = 20 :=
-      size_windowBA ba (ho + 12) 20 (by omega)
-    simp [h, hsz]
-  · simp [h]
-
-/-- The fused static-element array clause: read the length word, run the fused
-element walk, and check the length bound — one wrapper for every static
-element type, so the clause is written once. -/
-def finishArray {t : Ty} (ba : ByteArray) (off : Nat)
-    (walk : (k ho : Nat) → Option { vs : List (ValBA t) // vs.length = k }) :
-    Option (ValBA (.array t) × Nat) :=
-  match natAtBA ba off with
-  | none => none
-  | some k =>
-      if hb : k < 2 ^ 64 then
-        match walk k (off + 32) with
-        | some vs => some (⟨vs.val, by rw [vs.property]; exact hb⟩, 32 + k * 32)
-        | none => none
-      else none
-
-/-- A static-element array read through the fused walk is the generic one.
-`hsz` is `t.headSize = 32`: every static element is one word, so the generic
-walk advances the head by `k * t.headSize` and the wrapper reports `k * 32`. -/
-private theorem array_fused_eq {t : Ty} (hsz : t.headSize = 32)
-    (read : ByteArray → Nat → Option (ValBA t))
-    (hstep : ∀ (ba : ByteArray) (ho to E : Nat), (decodeElemBAVal t).run ba ho to E =
-      match read ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none)
-    (ba : ByteArray) (off : Nat) :
-    decodeBAValFast (.array t) ba off = finishArray ba off (decodeStaticElems read ba) := by
-  cases hk : natAtBA ba off with
-  | none => rw [decodeBAValFast_array_none hk]; simp only [finishArray, hk]
-  | some k =>
-      by_cases hb : k < 2 ^ 64
-      · rw [decodeBAValFast_array_pos hk hb]
-        simp only [finishArray, hk, hsz, dite_eq_left hb]
-        rw [decodeStaticElems_run read hstep ba k]
-        cases hrec : decodeStaticElems read ba k (off + 32) <;> rfl
-      · rw [decodeBAValFast_array_big hk hb]
-        simp only [finishArray, hk, dite_eq_right hb]
-
-/-! ### the `bytes[]` and `string[]` fast paths
-
-A dynamic element is an offset word plus a payload at the tail cursor, so its
-walk threads three cursors instead of one — but the element read itself is
-just the packed-payload helper `decodeBAValFast` already calls
-(`decodeBytesBAVal` / `decodeStringBAVal`), which is why the readers below
-call it rather than restating the payload: the bound proof rides along.
-
-The element step is shared by every dynamic component (`elemAt`): check the
-offset word against the frontier, read the value at the tail cursor, advance
-the head by one word and the tail and frontier by what the value consumed.
-The reader returns a `GetBA.Result` rather than a plain value because the
-generic walk returns one: that makes the run lemma an equality of options with
-no arithmetic on `32 * (k + 1)` and no nested-match transport. -/
-
-/-- One dynamic component: its head word must equal the tail frontier `E`, and
-the value itself is read at the tail cursor `to`.  The head advances by the
-word alone; tail and frontier advance by the bytes the value consumed. -/
-@[inline] def elemAt {t : Ty} (read : ByteArray → Nat → Option (ValBA t × Nat))
-    (ba : ByteArray) (ho to E : Nat) : Option (GetBA.Result (ValBA t)) :=
-  match natAtBA ba ho with
-  | none => none
-  | some o =>
-      if o = E then
-        match read ba to with
-        | some (v, n) => some ⟨v, ho + 32, to + n, E + n⟩
-        | none => none
-      else none
-
-/-- Read `k` consecutive dynamic elements at the head cursor `ho`, the tail
-cursor `to` and the frontier `E`; returns the list and the three cursors the
-run reached. -/
-@[specialize] def decodeDynElems {t : Ty}
-    (read : ByteArray → Nat → Option (ValBA t × Nat)) (ba : ByteArray) :
-    (k : Nat) → (ho to E : Nat) →
-      Option (GetBA.Result { vs : List (ValBA t) // vs.length = k })
-  | 0, ho, to, E => some ⟨⟨[], rfl⟩, ho, to, E⟩
-  | k + 1, ho, to, E =>
-      match elemAt read ba ho to E with
-      | none => none
-      | some r =>
-          match decodeDynElems read ba k r.head r.tails r.frontier with
-          | none => none
-          | some s =>
-              some ⟨⟨r.val :: s.val.val, by simp [s.val.property]⟩,
-                s.head, s.tails, s.frontier⟩
-
-private theorem decodeElemBAVal_bytes_run (ba : ByteArray) (ho to E : Nat) :
-    (decodeElemBAVal .bytes).run ba ho to E =
-      elemAt decodeBytesBAVal ba ho to E := by
-  rw [decodeElemBAVal]
-  simp only [Ty.isStatic, decodeBAValFast]
-  unfold elemAt
-  rfl
-
-private theorem decodeElemBAVal_string_run (ba : ByteArray) (ho to E : Nat) :
-    (decodeElemBAVal .string).run ba ho to E =
-      elemAt decodeStringBAVal ba ho to E := by
-  rw [decodeElemBAVal]
-  simp only [Ty.isStatic, decodeBAValFast]
-  unfold elemAt
-  rfl
-
-/-- The fused dynamic walk is the generic one: the monad's binds and element
-wrapper disappear, leaving the same option and the same three cursors. -/
-theorem decodeDynElems_run {t : Ty} (read : ByteArray → Nat → Option (ValBA t × Nat))
-    (hstep : ∀ (ba : ByteArray) (ho to E : Nat), (decodeElemBAVal t).run ba ho to E =
-      elemAt read ba ho to E)
-    (ba : ByteArray) (k : Nat) :
-    ∀ ho to E, (decodeElemsBAVal t k).run ba ho to E =
-      decodeDynElems read ba k ho to E := by
-  induction k with
-  | zero =>
-      intro ho to E
-      simp [decodeElemsBAVal, decodeDynElems]
-  | succ k ih =>
-      intro ho to E
-      rw [decodeElemsBAVal, decodeDynElems]
-      simp only [GetBA.bind_run, hstep]
-      cases h : elemAt read ba ho to E with
-      | none => rfl
-      | some r =>
-          simp only []
-          rw [ih r.head r.tails r.frontier]
-          cases h2 : decodeDynElems read ba k r.head r.tails r.frontier with
-          | none => rfl
-          | some s => rfl
-
-/-- The fused fixed-size static-element array clause: no length word, and the
-frontier is `n * 32` from the type. -/
-def finishFixedStatic {t : Ty} (n : Nat) (hn : 0 < n) (_ba : ByteArray) (off : Nat)
-    (walk : (k ho : Nat) → Option { vs : List (ValBA t) // vs.length = k }) :
-    Option (ValBA (.fixedArray t n hn) × Nat) :=
-  match walk n off with
-  | some vs => some (⟨vs.val, vs.property⟩, n * 32)
-  | none => none
-
-private theorem fixedArray_static_fused_eq {t : Ty} {n : Nat} {hn : 0 < n}
-    (hsz : t.headSize = 32)
-    (read : ByteArray → Nat → Option (ValBA t))
-    (hstep : ∀ (ba : ByteArray) (ho to E : Nat), (decodeElemBAVal t).run ba ho to E =
-      match read ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none)
-    (ba : ByteArray) (off : Nat) :
-    decodeBAValFast (.fixedArray t n hn) ba off =
-      finishFixedStatic n hn ba off (decodeStaticElems read ba) := by
-  have hdef : decodeBAValFast (.fixedArray t n hn) ba off =
-      (match (decodeElemsBAVal t n).run ba off (off + n * t.headSize) (n * t.headSize) with
-       | some r => some (r.val, r.frontier)
-       | none => none) := by simp only [decodeBAValFast]
-  rw [hdef, hsz]
-  have hrun := decodeStaticElems_run read hstep ba n off (off + n * t.headSize) (n * t.headSize)
-  rw [hsz] at hrun
-  rw [hrun]
-  unfold finishFixedStatic
-  cases h : decodeStaticElems read ba n off with
-  | none => rfl
-  | some vs => rfl
-
-/-- The fused fixed-size dynamic-element array clause: three cursors, no
-length word. -/
-def finishFixedDyn {t : Ty} (n : Nat) (hn : 0 < n) (ba : ByteArray) (off : Nat)
-    (read : ByteArray → Nat → Option (ValBA t × Nat)) :
-    Option (ValBA (.fixedArray t n hn) × Nat) :=
-  match decodeDynElems read ba n off (off + n * t.headSize) (n * t.headSize) with
-  | some r => some (⟨r.val.val, r.val.property⟩, r.frontier)
-  | none => none
-
-private theorem fixedArray_dyn_fused_eq {t : Ty} {n : Nat} {hn : 0 < n}
-    (read : ByteArray → Nat → Option (ValBA t × Nat))
-    (hstep : ∀ (ba : ByteArray) (ho to E : Nat), (decodeElemBAVal t).run ba ho to E =
-      elemAt read ba ho to E)
-    (ba : ByteArray) (off : Nat) :
-    decodeBAValFast (.fixedArray t n hn) ba off =
-      finishFixedDyn n hn ba off read := by
-  have hdef : decodeBAValFast (.fixedArray t n hn) ba off =
-      (match (decodeElemsBAVal t n).run ba off (off + n * t.headSize) (n * t.headSize) with
-       | some r => some (r.val, r.frontier)
-       | none => none) := by simp only [decodeBAValFast]
-  rw [hdef]
-  have hrun := decodeDynElems_run read hstep ba n off (off + n * t.headSize) (n * t.headSize)
-  rw [hrun]
-  unfold finishFixedDyn
-  rfl
-
-/-- `decodeBAValFast` with the element walks fused (the swap the compiler acts
-on; every theorem stays stated over `decodeBAValFast`).  Static-element arrays
-share one clause (`finishArray` + a reader); `bytes[]`/`string[]` thread the
-three cursors through `elemAt`; the rest is the walker. -/
-def decodeBAValFused (t : Ty) (ba : ByteArray) (off : Nat) : Option (ValBA t × Nat) :=
-  match t with
-  | .array .bool => finishArray ba off (decodeStaticElems readBoolBA ba)
-  | .array (.bytesN m) => finishArray ba off (decodeStaticElems (readBytesNBA m) ba)
-  | .array .address => finishArray ba off (decodeStaticElems readAddressBA ba)
-  | .array .bytes =>
-      match natAtBA ba off with
-      | none => none
-      | some k =>
-          if hb : k < 2 ^ 64 then
-            match decodeDynElems decodeBytesBAVal ba k (off + 32) (off + 32 + k * 32) (k * 32) with
-            | some r => some (⟨r.val.val, by rw [r.val.property]; exact hb⟩, 32 + r.frontier)
-            | none => none
-          else none
-  | .array .string =>
-      match natAtBA ba off with
-      | none => none
-      | some k =>
-          if hb : k < 2 ^ 64 then
-            match decodeDynElems decodeStringBAVal ba k (off + 32) (off + 32 + k * 32) (k * 32) with
-            | some r => some (⟨r.val.val, by rw [r.val.property]; exact hb⟩, 32 + r.frontier)
-            | none => none
-          else none
-  | .array (.uint m) =>
-      if hm : 256 ≤ m.bits then
-        finishArray ba off (decodeStaticElems (readUintBAWide m hm) ba)
-      else
-        finishArray ba off (decodeStaticElems (readUintBANarrow m) ba)
-  | .array (.int m) =>
-      finishArray ba off (decodeStaticElems (readIntBA m) ba)
-  | .fixedArray .bytes n hn =>
-      finishFixedDyn n hn ba off decodeBytesBAVal
-  | .fixedArray .string n hn =>
-      finishFixedDyn n hn ba off decodeStringBAVal
-  | .fixedArray (.uint m) n hn =>
-      if hm : 256 ≤ m.bits then
-        finishFixedStatic n hn ba off (decodeStaticElems (readUintBAWide m hm) ba)
-      else
-        finishFixedStatic n hn ba off (decodeStaticElems (readUintBANarrow m) ba)
-  | .fixedArray (.int m) n hn =>
-      finishFixedStatic n hn ba off (decodeStaticElems (readIntBA m) ba)
-  | .fixedArray .bool n hn =>
-      finishFixedStatic n hn ba off (decodeStaticElems readBoolBA ba)
-  | .fixedArray (.bytesN m) n hn =>
-      finishFixedStatic n hn ba off (decodeStaticElems (readBytesNBA m) ba)
-  | .fixedArray .address n hn =>
-      finishFixedStatic n hn ba off (decodeStaticElems readAddressBA ba)
-  | t => decodeBAValFast t ba off
-
-/-- The element walks, fused into the walker: for a static-element array the
-generic element loop is replaced by one that reads a word per element
-(`decodeStaticElems`), and for `bytes`/`string` by the three-cursor `elemAt`
-walk (`decodeDynElems`).  This is the optimization half of the `@[csimp]` swap; the correctness
-half is the merged family below. -/
-theorem decodeBAValFast_eq_fused : @decodeBAValFast = @decodeBAValFused := by
-  funext t ba off
-  match t with
-  | .array .bool =>
-      refine array_fused_eq (t := .bool) rfl readBoolBA ?_ ba off
-      intro ba ho to E
-      cases h : readBoolBA ba ho <;> simpa [h] using elemBAVal_bool_run ba ho to E
-  | .array (.bytesN m) =>
-      refine array_fused_eq (t := .bytesN m) rfl (readBytesNBA m) ?_ ba off
-      intro ba ho to E
-      cases h : readBytesNBA m ba ho <;> simpa [h] using elemBAVal_bytesN_run m ba ho to E
-  | .array .address =>
-      refine array_fused_eq (t := .address) rfl readAddressBA ?_ ba off
-      intro ba ho to E
-      cases h : readAddressBA ba ho <;> simpa [h] using elemBAVal_address_run ba ho to E
-  | .array .bytes =>
-      show decodeBAValFast (.array .bytes) ba off =
-        match natAtBA ba off with
-        | none => none
-        | some k =>
-            if hb : k < 2 ^ 64 then
-              match decodeDynElems decodeBytesBAVal ba k (off + 32) (off + 32 + k * 32) (k * 32) with
-              | some r => some (⟨r.val.val, by rw [r.val.property]; exact hb⟩, 32 + r.frontier)
-              | none => none
-            else none
-      cases hk : natAtBA ba off with
-      | none => rw [decodeBAValFast_array_none hk]
-      | some k =>
-          by_cases hb : k < 2 ^ 64
-          · rw [decodeBAValFast_array_pos hk hb]
-            simp only [Ty.headSize, dite_eq_left hb]
-            rw [decodeDynElems_run decodeBytesBAVal decodeElemBAVal_bytes_run ba k]
-            cases hrec : decodeDynElems decodeBytesBAVal ba k (off + 32) (off + 32 + k * 32)
-                (k * 32) with
-            | none => rfl
-            | some r => rfl
-          · rw [decodeBAValFast_array_big hk hb]
-            simp only [dite_eq_right hb]
-  | .array .string =>
-      show decodeBAValFast (.array .string) ba off =
-        match natAtBA ba off with
-        | none => none
-        | some k =>
-            if hb : k < 2 ^ 64 then
-              match decodeDynElems decodeStringBAVal ba k (off + 32) (off + 32 + k * 32) (k * 32) with
-              | some r => some (⟨r.val.val, by rw [r.val.property]; exact hb⟩, 32 + r.frontier)
-              | none => none
-            else none
-      cases hk : natAtBA ba off with
-      | none => rw [decodeBAValFast_array_none hk]
-      | some k =>
-          by_cases hb : k < 2 ^ 64
-          · rw [decodeBAValFast_array_pos hk hb]
-            simp only [Ty.headSize, dite_eq_left hb]
-            rw [decodeDynElems_run decodeStringBAVal decodeElemBAVal_string_run ba k]
-            cases hrec : decodeDynElems decodeStringBAVal ba k (off + 32) (off + 32 + k * 32)
-                (k * 32) with
-            | none => rfl
-            | some r => rfl
-          · rw [decodeBAValFast_array_big hk hb]
-            simp only [dite_eq_right hb]
-  | .array (.uint m) =>
-      show decodeBAValFast (.array (.uint m)) ba off =
-        if hm : 256 ≤ m.bits then
-          finishArray ba off (decodeStaticElems (readUintBAWide m hm) ba)
-        else
-          finishArray ba off (decodeStaticElems (readUintBANarrow m) ba)
-      by_cases hm : 256 ≤ m.bits
-      · rw [dite_eq_left hm]
-        refine array_fused_eq (t := .uint m) rfl (readUintBAWide m hm) ?_ ba off
-        intro ba ho to E
-        cases h : readUintBAWide m hm ba ho <;>
-          simpa [h] using elemBAVal_uint_wide_run m hm ba ho to E
-      · rw [dite_eq_right hm]
-        refine array_fused_eq (t := .uint m) rfl (readUintBANarrow m) ?_ ba off
-        intro ba ho to E
-        cases h : readUintBANarrow m ba ho <;>
-          simpa [h] using elemBAVal_uint_narrow_run m hm ba ho to E
-  | .array (.int m) =>
-      show decodeBAValFast (.array (.int m)) ba off =
-        finishArray ba off (decodeStaticElems (readIntBA m) ba)
-      refine array_fused_eq (t := .int m) rfl (readIntBA m) ?_ ba off
-      intro ba ho to E
-      cases h : readIntBA m ba ho <;> simpa [h] using elemBAVal_int_run m ba ho to E
-  | .fixedArray .bytes n hn =>
-      show decodeBAValFast (.fixedArray .bytes n hn) ba off =
-        finishFixedDyn n hn ba off decodeBytesBAVal
-      exact fixedArray_dyn_fused_eq decodeBytesBAVal decodeElemBAVal_bytes_run ba off
-  | .fixedArray .string n hn =>
-      show decodeBAValFast (.fixedArray .string n hn) ba off =
-        finishFixedDyn n hn ba off decodeStringBAVal
-      exact fixedArray_dyn_fused_eq decodeStringBAVal decodeElemBAVal_string_run ba off
-  | .fixedArray (.uint m) n hn =>
-      show decodeBAValFast (.fixedArray (.uint m) n hn) ba off =
-        if hm : 256 ≤ m.bits then
-          finishFixedStatic n hn ba off (decodeStaticElems (readUintBAWide m hm) ba)
-        else
-          finishFixedStatic n hn ba off (decodeStaticElems (readUintBANarrow m) ba)
-      by_cases hm : 256 ≤ m.bits
-      · rw [dite_eq_left hm]
-        refine fixedArray_static_fused_eq (t := .uint m) (n := n) (hn := hn) rfl
-          (readUintBAWide m hm) ?_ ba off
-        intro ba ho to E
-        cases h : readUintBAWide m hm ba ho <;>
-          simpa [h] using elemBAVal_uint_wide_run m hm ba ho to E
-      · rw [dite_eq_right hm]
-        refine fixedArray_static_fused_eq (t := .uint m) (n := n) (hn := hn) rfl
-          (readUintBANarrow m) ?_ ba off
-        intro ba ho to E
-        cases h : readUintBANarrow m ba ho <;>
-          simpa [h] using elemBAVal_uint_narrow_run m hm ba ho to E
-  | .fixedArray (.int m) n hn =>
-      show decodeBAValFast (.fixedArray (.int m) n hn) ba off =
-        finishFixedStatic n hn ba off (decodeStaticElems (readIntBA m) ba)
-      refine fixedArray_static_fused_eq (t := .int m) (n := n) (hn := hn) rfl (readIntBA m) ?_ ba off
-      intro ba ho to E
-      cases h : readIntBA m ba ho <;> simpa [h] using elemBAVal_int_run m ba ho to E
-  | .fixedArray .bool n hn =>
-      show decodeBAValFast (.fixedArray .bool n hn) ba off =
-        finishFixedStatic n hn ba off (decodeStaticElems readBoolBA ba)
-      refine fixedArray_static_fused_eq (t := .bool) (n := n) (hn := hn) rfl readBoolBA ?_ ba off
-      intro ba ho to E
-      cases h : readBoolBA ba ho <;> simpa [h] using elemBAVal_bool_run ba ho to E
-  | .fixedArray (.bytesN m) n hn =>
-      show decodeBAValFast (.fixedArray (.bytesN m) n hn) ba off =
-        finishFixedStatic n hn ba off (decodeStaticElems (readBytesNBA m) ba)
-      refine fixedArray_static_fused_eq (t := .bytesN m) (n := n) (hn := hn) rfl (readBytesNBA m) ?_ ba off
-      intro ba ho to E
-      cases h : readBytesNBA m ba ho <;> simpa [h] using elemBAVal_bytesN_run m ba ho to E
-  | .fixedArray .address n hn =>
-      show decodeBAValFast (.fixedArray .address n hn) ba off =
-        finishFixedStatic n hn ba off (decodeStaticElems readAddressBA ba)
-      refine fixedArray_static_fused_eq (t := .address) (n := n) (hn := hn) rfl readAddressBA ?_ ba off
-      intro ba ho to E
-      cases h : readAddressBA ba ho <;> simpa [h] using elemBAVal_address_run ba ho to E
-  | .uint _ | .int _ | .bool | .address | .bytesN _ | .bytes | .string
-  | .tuple _ _ | .array (.array _) | .array (.fixedArray _ _ _) | .array (.tuple _ _)
-  | .fixedArray (.array _) _ _ | .fixedArray (.fixedArray _ _ _) _ _
-  | .fixedArray (.tuple _ _) _ _ => rfl
-
 /-! ## one agreement family: the walker against the specification
 
-The runtime decoder is *defined* as the specification decoder composed with
-`ValBA.ofList`, so the gap the `@[csimp]` swap has to close is a single
-family: the offset walker reads what `Spec.decode` reads, at the same offset,
-under the denotation.  This replaces two families (walker → list walker →
-specification) and the list walker between them.
+What the `@[csimp]` swap has to close: the offset walker reads what
+`Spec.decode` reads, at the same offset, under the denotation.
 
-Every clause is an explicit case split, because `grind` cannot push the
-denotation's `Option.map` through a `match`: the walker's clauses produce
-packed values, the specification's produce list values, and the map sits
-outside the match.  `run_of_map_some`/`run_of_map_none` turn the sibling's map
-equality into the specification's answer once the walker's match is known.
-
-Most clauses are one `grind`: rewriting the specification side back to the
-walker's own primitive puts the *same term* under both matches (`←
-decodeIntBA_eq`, `← decodeAddressBA_eq`, `← decodeBoolBA_eq`, and for the two
-packed windows `← decodeUintBA_eq` / `← decodeBytesNBA_eq`), and `grind` then
-splits that one discriminant and reduces both matches.  The packed windows need
-one more hint: the bridge is `map_toNat_wordAtBA` / `decodeBytesNBAVal_eq`, a
-*map* equation, so `decodeUintBA` — `natAtBA` by definition — has to be in the
-hint list for `grind` to unfold it and meet the bridge's right-hand side.  The
-type mismatch is not the obstacle: the walker's `Option UInt256` against the
-specification's `Option Nat` is exactly what the old clone transport crossed,
-with the same hints.  The hint list is the obstacle.
-
-Two kinds of clause stay explicit.  `bytes`/`string` read a length word and
-their result depends on it, so the specification clause is a *dependent* match
-(`match hp : decodeBytesPrefix …`); that blocks rewriting its scrutinee back to
-the packed primitive, so those clauses split both matches and hand
-`decodeBytesPrefixBAVal_eq` (and, for `string`, the three `fromUTF8?_*`
-injectivity facts) to `grind`.  `array`/`fixedArray`/`tuple` discharge their
-obligation with a sibling's run equality (`decodeElemsBAVal_eq_spec`, …), which
-is a map equality over a `GetBA` run: `grind` cannot case the run under the
-denotation's map and then apply it, so those clauses case on the run and read
-the answer off with `run_of_map_some`/`run_of_map_none`. -/
+A leaf clause rewrites the specification back to the walker's own primitive
+(`← decodeBoolBA_eq`, `← readAddressBA_eq`, …), which puts the *same term* under
+both matches for `grind` to split.  The others are explicit case splits.
+`bytes`/`string` match their length word *dependently*, so that scrutinee cannot
+be rewritten; and a compound clause applies a sibling's *map* equality over a
+`GetBA` run, which `grind` cannot case under the map, so
+`run_of_map_some`/`run_of_map_none` read the specification's answer off the
+walker's. -/
 
 /-- Reading a `…_eq_spec` map equality at a `some`: the specification's answer
 is the sibling's answer, mapped.  This is how a clause reads the specification
@@ -1332,43 +945,22 @@ theorem decodeBAValFast_eq_spec (t : Ty) (ba : ByteArray) (off : Nat) :
       (decode t (ba.data.toList.drop off)).map (fun p => (p.1, p.2.1)) := by
   cases t with
   | uint m =>
-      simp only [decodeBAValFast, decode, ← decodeUintBA_eq, decodeUintBA]
-      have hnat : natAtBA ba off = (wordAtBA ba off).map UInt256.toNat :=
-        (map_toNat_wordAtBA ba off).symm
-      rw [hnat]
-      cases hw : wordAtBA ba off with
-      | none => simp only [Option.map_none]
-      | some w =>
-          simp only [Option.map_some]
-          by_cases hm : 256 ≤ m.bits
-          · have hle : w.toNat < 2 ^ m.bits := toNat_lt_two_pow_of_le w hm
-            rw [dite_eq_left hm, dite_eq_left hle]
-            simp [ValBA.toList]
-          · rw [dite_eq_right hm]
-            by_cases hfit : uintFits m w
-            · have hle : w.toNat < 2 ^ m.bits := (uintFits_true m w).mp hfit
-              rw [dite_eq_left hfit, dite_eq_left hle]
-              simp [ValBA.toList]
-            · have hge : ¬ w.toNat < 2 ^ m.bits := by
-                intro hh
-                exact hfit ((uintFits_true m w).mpr hh)
-              rw [dite_eq_right hfit, dite_eq_right hge]
-              rfl
+      rw [decodeBAValFast]
+      exact decodeUintBAVal_eq m ba off
   | int m =>
-      simp only [decodeBAValFast]
+      rw [decodeBAValFast]
       exact decodeIntBAVal_eq m ba off
   | bool =>
-      simp only [decodeBAValFast, decode, decodeBoolBA_eq]
-      grind [ValBA.toList]
+      simp only [decodeBAValFast, decode, ← decodeBoolBA_eq]
+      grind [ValBA.toList, leaf, readBoolBA]
   | address =>
-      simp only [decodeBAValFast, decode]
-      rw [← decodeAddressBA_eq]
+      simp only [decodeBAValFast, decode, ← decodeAddressBA_eq, ← readAddressBA_eq]
       unfold ValBA.toList
-      grind [decodeAddressBAVal_eq ba off, Binary.ByteArray.size_eq_toList_length]
+      grind [leaf, Binary.ByteArray.size_eq_toList_length]
   | bytesN m =>
-      simp only [decodeBAValFast, decode, ← decodeBytesNBA_eq]
+      simp only [decodeBAValFast, decode, ← decodeBytesNBA_eq, ← readBytesNBA_eq]
       unfold ValBA.toList
-      grind [decodeBytesNBAVal_eq m.bytes ba off, Binary.ByteArray.size_eq_toList_length]
+      grind [leaf, Binary.ByteArray.size_eq_toList_length]
   | bytes =>
       simp only [decodeBAValFast]
       exact decodeBytesBAVal_eq_spec ba off
@@ -1405,7 +997,7 @@ theorem decodeBAValFast_eq_spec (t : Ty) (ba : ByteArray) (off : Nat) :
               unfold ValBA.toList
               rfl
   | fixedArray t n _ =>
-      simp only [decodeBAValFast, decode]
+      simp only [decodeBAValFast_fixedArray, decode]
       rw [drop_drop_ba]
       cases he : (decodeElemsBAVal t n).run ba off (off + n * t.headSize) (n * t.headSize) with
       | none =>
@@ -1420,7 +1012,7 @@ theorem decodeBAValFast_eq_spec (t : Ty) (ba : ByteArray) (off : Nat) :
           unfold ValBA.toList
           rfl
   | tuple head tail =>
-      rw [decodeBAValFast, decode]
+      rw [decodeBAValFast_tuple, decode]
       have hde := decodeElemBAVal_eq_spec head ba off (off + (head.headSize + headSizeSum tail))
         (head.headSize + headSizeSum tail)
       simp only [drop_drop_ba]
@@ -1452,9 +1044,9 @@ theorem decodeElemBAVal_eq_spec (t : Ty) (ba : ByteArray) (ho to E : Nat) :
         (fun r => ⟨ValBA.toList t r.val, ba.data.toList.drop r.head,
           ba.data.toList.drop r.tails, r.frontier⟩) =
       (decodeElem t).run (ba.data.toList.drop ho) (ba.data.toList.drop to) E := by
-  rw [decodeElemBAVal, decodeElem]
+  rw [decodeElemBAVal_run, decodeElemRun, decodeElem]
   cases hs : t.isStatic
-  · simp only []
+  · simp only [elemAt]
     rw [natAtBA_eq]
     cases hnat : natAt (ba.data.toList.drop ho) 0 with
     | none => rfl
@@ -1501,9 +1093,9 @@ theorem decodeElemsBAVal_eq_spec (t : Ty) (k : Nat) (ba : ByteArray) (ho to E : 
           ba.data.toList.drop r.head, ba.data.toList.drop r.tails, r.frontier⟩) =
       (decodeElems t k).run (ba.data.toList.drop ho) (ba.data.toList.drop to) E := by
   induction k generalizing ho to E with
-  | zero => simp [decodeElemsBAVal, decodeElems]
+  | zero => simp [decodeElemsBAVal_zero, decodeElems]
   | succ k ih =>
-      simp only [decodeElemsBAVal, decodeElems, GetBA.bind_run, Get2.bind_run,
+      simp only [decodeElemsBAVal_succ, decodeElems, GetBA.bind_run, Get2.bind_run,
         GetBA.pure_run, Get2.pure_run]
       rw [← decodeElemBAVal_eq_spec t ba ho to E]
       cases h : (decodeElemBAVal t).run ba ho to E with
@@ -1521,9 +1113,9 @@ theorem decodeTupleBAVal_eq_spec : (ts : List Ty) → (ba : ByteArray) →
         (fun r => ⟨TupleValBA.toList ts r.val, ba.data.toList.drop r.head,
           ba.data.toList.drop r.tails, r.frontier⟩) =
       (decodeTuple ts).run (ba.data.toList.drop ho) (ba.data.toList.drop to) E
-  | [], ba, ho, to, E => by simp [decodeTupleBAVal, decodeTuple]
+  | [], ba, ho, to, E => by simp [decodeTupleBAVal_nil, decodeTuple]
   | t :: ts, ba, ho, to, E => by
-      simp only [decodeTupleBAVal, decodeTuple, GetBA.bind_run, Get2.bind_run,
+      simp only [decodeTupleBAVal_cons, decodeTuple, GetBA.bind_run, Get2.bind_run,
         GetBA.pure_run, Get2.pure_run]
       rw [← decodeElemBAVal_eq_spec t ba ho to E]
       cases h : (decodeElemBAVal t).run ba ho to E with
@@ -1578,21 +1170,16 @@ theorem decodeBAValFast_eq : @decodeBAValFast = @decodeBAVal := by
       simp only [Option.map_some, ValBA.toList_ofList]
 
 /-- **The swap the compiler acts on**: in compiled code the specification
-composition is replaced by the offset walker with the `uint` array fast path
-fused in. -/
-@[csimp] theorem decodeBAVal_eq_fused : @decodeBAVal = @decodeBAValFused :=
-  decodeBAValFast_eq.symm.trans decodeBAValFast_eq_fused
-
-/-- The fused walker is the definition too, by the two halves above. -/
-theorem decodeBAValFused_eq : @decodeBAValFused = @decodeBAVal :=
-  decodeBAValFast_eq_fused.symm.trans decodeBAValFast_eq
+composition is replaced by the offset walker. -/
+@[csimp] theorem decodeBAVal_eq_fast : @decodeBAVal = @decodeBAValFast :=
+  decodeBAValFast_eq.symm
 
 /-- **List-valued fast path**: one packed walk, with the payloads denoted back
 to the lists `t.Val` calls for.  This is what keeps `decodeStrictBA` — the
 `t.Val`-level decoder, and the benchmark's baseline — off the buffer-slicing
 path `Spec.decodeStrict` takes. -/
 def decodeStrictBAFast (t : Ty) (ba : ByteArray) : Option t.Val :=
-  match decodeBAValFused t ba 0 with
+  match decodeBAValFast t ba 0 with
   | some (v, n) => if n = ba.size then some (ValBA.toList t v) else none
   | none => none
 
@@ -1602,7 +1189,7 @@ are the same test once `decode_sound` relates the spec's remainder to the byte
 count. -/
 @[csimp] theorem decodeStrictBA_eq_fast : @decodeStrictBA = @decodeStrictBAFast := by
   funext t ba
-  rw [decodeStrictBAFast, decodeStrictBA, decodeStrict, decodeBAValFused_eq, decodeBAVal,
+  rw [decodeStrictBAFast, decodeStrictBA, decodeStrict, decodeBAValFast_eq, decodeBAVal,
     List.drop_zero]
   cases hd : decode t ba.data.toList with
   | none => rfl

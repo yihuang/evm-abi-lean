@@ -43,27 +43,16 @@ open EvmAbi.Codec.ByteArray
 def Reads (t : Ty) (g : ByteArray → Nat → Option (ValBA t × Nat)) : Prop :=
   ∀ ba off, g ba off = decodeBAValFast t ba off
 
-/-- Two `GetBA` programs that run the same are the same. -/
-private theorem getBA_ext {α : Type} {x y : GetBA α} (h : x.run = y.run) : x = y := by
-  cases x; cases y; congr
-
 /-! ## the leaves
 
 One reader per primitive clause of `decodeBAVal`.  The `bytes` and `string`
-clauses carry the payload's `< 2 ^ 256` bound inside the value they return;
+clauses carry the payload's `< 2 ^ 64` bound inside the value they return;
 that bound is extracted here as a lemma so the reader can state it in one
 line (and so the emitter never has to print a proof). -/
 
 /-- Read a `uintM`. -/
 def readUint (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.uint m) × Nat) :=
-  match wordAtBA ba off with
-  | some w =>
-      if hm : 256 ≤ m.bits then
-        some (⟨w, toNat_lt_two_pow_of_le w hm⟩, 32)
-      else if hfit : uintFits m w then
-        some (⟨w, (uintFits_true m w).mp hfit⟩, 32)
-      else none
-  | none => none
+  decodeUintBAVal m ba off
 
 theorem reads_uint (m : Width) : Reads (.uint m) (readUint m) := by
   intro ba off; rw [decodeBAValFast.eq_1]; rfl
@@ -77,27 +66,21 @@ theorem reads_int (m : Width) : Reads (.int m) (readInt m) := by
 
 /-- Read a `bool`. -/
 def readBool (ba : ByteArray) (off : Nat) : Option (ValBA .bool × Nat) :=
-  match decodeBoolBA ba off with
-  | some b => some (b, 32)
-  | none => none
+  leaf (t := .bool) readBoolBA ba off
 
 theorem reads_bool : Reads .bool readBool := by
   intro ba off; rw [decodeBAValFast.eq_3]; rfl
 
 /-- Read an `address`. -/
 def readAddress (ba : ByteArray) (off : Nat) : Option (ValBA .address × Nat) :=
-  match decodeAddressBAVal ba off with
-  | some bs => if h : bs.size = 20 then some (⟨bs, h⟩, 32) else none
-  | none => none
+  leaf readAddressBA ba off
 
 theorem reads_address : Reads .address readAddress := by
   intro ba off; rw [decodeBAValFast.eq_4]; rfl
 
 /-- Read a `bytesN`. -/
 def readBytesN (m : Width) (ba : ByteArray) (off : Nat) : Option (ValBA (.bytesN m) × Nat) :=
-  match decodeBytesNBAVal m.bytes ba off with
-  | some bs => if h : bs.size = m.bytes then some (⟨bs, h⟩, 32) else none
-  | none => none
+  leaf (readBytesNBA m) ba off
 
 theorem reads_bytesN (m : Width) : Reads (.bytesN m) (readBytesN m) := by
   intro ba off; rw [decodeBAValFast.eq_5]; rfl
@@ -139,27 +122,21 @@ structure the compiler can fold into the loop body. -/
 value itself is read at the tail cursor. -/
 @[inline] def elemDyn {t : Ty} (d : ByteArray → Nat → Option (ValBA t × Nat)) :
     GetBA (ValBA t) :=
-  ⟨fun ba ho to E =>
-    match natAtBA ba ho with
-    | none => none
-    | some o =>
-        if o = E then
-          match d ba to with
-          | none => none
-          | some (v, n) => some ⟨v, ho + 32, to + n, E + n⟩
-        else none⟩
+  ⟨elemAt d⟩
 
 theorem elemStatic_eq {t : Ty} {d : ByteArray → Nat → Option (ValBA t × Nat)}
     (hs : t.isStatic = true) (hd : Reads t d) : elemStatic d = decodeElemBAVal t := by
-  refine getBA_ext ?_
+  refine GetBA.ext_run ?_
   funext ba ho to E
-  grind [elemStatic, decodeElemBAVal, hd ba ho]
+  rw [decodeElemBAVal_run, decodeElemRun]
+  grind [elemStatic, hd ba ho]
 
 theorem elemDyn_eq {t : Ty} {d : ByteArray → Nat → Option (ValBA t × Nat)}
     (hs : t.isStatic = false) (hd : Reads t d) : elemDyn d = decodeElemBAVal t := by
-  refine getBA_ext ?_
+  refine GetBA.ext_run ?_
   funext ba ho to E
-  grind [elemDyn, decodeElemBAVal, hd ba to]
+  rw [decodeElemBAVal_run, decodeElemRun, hs, ← funext fun ba => funext (hd ba)]
+  rfl
 
 /-! ### the tuple chain -/
 
@@ -184,7 +161,7 @@ component directly instead of through a field. -/
 def consNil : GetBA (TupleValBA []) := pure ()
 
 theorem consNil_eq : consNil = decodeTupleBAVal [] := by
-  rw [decodeTupleBAVal.eq_1]; rfl
+  rw [decodeTupleBAVal_nil]; rfl
 
 theorem cons_eq {t : Ty} {ts : List Ty}
     {mk : (ByteArray → Nat → Option (ValBA t × Nat)) → GetBA (ValBA t)}
@@ -192,8 +169,8 @@ theorem cons_eq {t : Ty} {ts : List Ty}
     (he : mk d = decodeElemBAVal t) (hk : k = decodeTupleBAVal ts) :
     cons mk d k = decodeTupleBAVal (t :: ts) := by
   subst hk
-  rw [decodeTupleBAVal.eq_2]
-  refine getBA_ext ?_
+  rw [decodeTupleBAVal_cons]
+  refine GetBA.ext_run ?_
   funext ba ho to E
   grind [cons, GetBA.bind_run, GetBA.pure_run]
 
@@ -216,8 +193,8 @@ reader the compiler chose, instead of calling it through a field. -/
 theorem elems_eq {t : Ty} {mk : (ByteArray → Nat → Option (ValBA t × Nat)) → GetBA (ValBA t)}
     {d : ByteArray → Nat → Option (ValBA t × Nat)} (he : mk d = decodeElemBAVal t) :
     ∀ k, elems mk d k = decodeElemsBAVal t k
-  | 0 => by rw [decodeElemsBAVal]; rfl
-  | k + 1 => by rw [decodeElemsBAVal, elems, elems_eq he k, he]
+  | 0 => by rw [decodeElemsBAVal_zero]; rfl
+  | k + 1 => by rw [decodeElemsBAVal_succ, elems, elems_eq he k, he]
 
 /-- The static-element version of `elems`: the component is read inline by `d`
 and the loop threads only the head cursor, with no `GetBA` bind per element. -/
@@ -241,7 +218,7 @@ theorem elemsStatic_eq_elems (d : ByteArray → Nat → Option (ValBA t × Nat))
     ∀ k, elemsStatic d k = elems elemStatic d k
   | 0 => rfl
   | k + 1 => by
-      apply getBA_ext
+      apply GetBA.ext_run
       funext ba ho to E
       simp only [elemsStatic, elems, elemStatic, GetBA.bind_run, GetBA.pure_run]
       rw [elemsStatic_eq_elems d k]
@@ -261,68 +238,19 @@ theorem elemsStatic_eq {t : Ty} {d : ByteArray → Nat → Option (ValBA t × Na
   rw [elemsStatic_eq_elems]
   exact elems_eq he k
 
-/-- A `GetBA` wrapper around `decodeStaticElems` with a direct (pair-free)
-element reader: the fused static-element loop.  `@[inline]`: `read` is a
-parameter, so the loop can only be specialised where the emitter supplies it. -/
+/-- The fused static-element loop as a `GetBA`: `decodeStaticElems` with a
+direct (pair-free) element reader.  `@[inline]`: `read` is a parameter, so the
+loop can only be specialised where the emitter supplies it. -/
 @[inline] def readerGetBA {t : Ty} (read : ByteArray → Nat → Option (ValBA t)) (k : Nat) :
     GetBA ({ vs : List (ValBA t) // vs.length = k }) :=
-  ⟨fun ba ho to E =>
-    match decodeStaticElems read ba k ho with
-    | some vs => some ⟨vs, ho + 32 * k, to, E⟩
-    | none => none⟩
+  ⟨fun ba ho to E => staticRun read ba k ho to E⟩
 
 theorem readerGetBA_eq {t : Ty} {read : ByteArray → Nat → Option (ValBA t)}
-    (hstep : ∀ (ba : ByteArray) (ho to E : Nat), (decodeElemBAVal t).run ba ho to E =
-      match read ba ho with
-      | some v => some ⟨v, ho + 32, to, E⟩
-      | none => none)
-    (k : Nat) : readerGetBA read k = decodeElemsBAVal t k := by
-  apply getBA_ext
+    (hs : t.isStatic = true) (hd : Reads t (leaf read)) (k : Nat) :
+    readerGetBA read k = decodeElemsBAVal t k := by
+  apply GetBA.ext_run
   funext ba ho to E
-  rw [decodeStaticElems_run read hstep ba k ho to E]
-  rfl
-
-theorem readerGetBA_uint_wide (m : Width) (hm : 256 ≤ m.bits) (k : Nat) :
-    readerGetBA (readUintBAWide m hm) k = decodeElemsBAVal (.uint m) k := by
-  apply readerGetBA_eq (t := .uint m) (read := readUintBAWide m hm) ?_ k
-  intro ba ho to E
-  rw [elemBAVal_uint_wide_run m hm ba ho to E]
-  cases h : readUintBAWide m hm ba ho <;> rfl
-
-theorem readerGetBA_uint_narrow (m : Width) (hn : ¬ 256 ≤ m.bits) (k : Nat) :
-    readerGetBA (readUintBANarrow m) k = decodeElemsBAVal (.uint m) k := by
-  apply readerGetBA_eq (t := .uint m) (read := readUintBANarrow m) ?_ k
-  intro ba ho to E
-  rw [elemBAVal_uint_narrow_run m hn ba ho to E]
-  cases h : readUintBANarrow m ba ho <;> rfl
-
-theorem readerGetBA_int (m : Width) (k : Nat) :
-    readerGetBA (readIntBA m) k = decodeElemsBAVal (.int m) k := by
-  apply readerGetBA_eq (t := .int m) (read := readIntBA m) ?_ k
-  intro ba ho to E
-  rw [elemBAVal_int_run m ba ho to E]
-  cases h : readIntBA m ba ho <;> rfl
-
-theorem readerGetBA_bool (k : Nat) :
-    readerGetBA readBoolBA k = decodeElemsBAVal .bool k := by
-  apply readerGetBA_eq (t := .bool) (read := readBoolBA) ?_ k
-  intro ba ho to E
-  rw [elemBAVal_bool_run ba ho to E]
-  cases h : readBoolBA ba ho <;> rfl
-
-theorem readerGetBA_address (k : Nat) :
-    readerGetBA readAddressBA k = decodeElemsBAVal .address k := by
-  apply readerGetBA_eq (t := .address) (read := readAddressBA) ?_ k
-  intro ba ho to E
-  rw [elemBAVal_address_run ba ho to E]
-  cases h : readAddressBA ba ho <;> rfl
-
-theorem readerGetBA_bytesN (m : Width) (k : Nat) :
-    readerGetBA (readBytesNBA m) k = decodeElemsBAVal (.bytesN m) k := by
-  apply readerGetBA_eq (t := .bytesN m) (read := readBytesNBA m) ?_ k
-  intro ba ho to E
-  rw [elemBAVal_bytesN_run m ba ho to E]
-  cases h : readBytesNBA m ba ho <;> rfl
+  exact (decodeStaticElems_run hs hd ba k ho to E).symm
 
 /-! ## the compound clauses
 
@@ -348,7 +276,7 @@ theorem reads_array {t : Ty} {hsz : Nat}
     Reads (.array t) (readArray hsz loop) := by
   subst hh
   intro ba off
-  rw [decodeBAValFast.eq_8, readArray]
+  rw [decodeBAValFast_array, readArray]
   simp only [he]
   rfl
 
@@ -366,7 +294,7 @@ theorem reads_fixedArray {t : Ty} {n : Nat} (hn : 0 < n) {hsz : Nat}
     Reads (.fixedArray t n hn) (readFixedArray hn hsz loop) := by
   subst hh
   intro ba off
-  rw [decodeBAValFast.eq_9, readFixedArray, he]
+  rw [decodeBAValFast_fixedArray, readFixedArray, he]
   rfl
 
 /-- Read a `(T₁, …, Tₙ)`: run the component chain over the two cursors. -/
@@ -382,8 +310,8 @@ theorem reads_tuple {head : Ty} {tail : List Ty} {hss : Nat}
     Reads (.tuple head tail) (readTuple hss k) := by
   subst hh; subst hk
   intro ba off
-  rw [decodeBAValFast.eq_10, readTuple]
-  grind [decodeTupleBAVal, GetBA.bind_run, GetBA.pure_run]
+  rw [decodeBAValFast_tuple, readTuple]
+  grind [decodeTupleBAVal_cons, GetBA.bind_run, GetBA.pure_run]
 
 /-! ## from reader to the user's decoder -/
 

@@ -338,7 +338,7 @@ theorem decodeUint_eq_window (buf : List UInt8) :
 /-- **`decodeAddress` is a byte test and a slice.**  Both of the decoder's
 steps -- the `< 2 ^ 160` guard and the `encodeBEU 20` re-expansion -- are
 statements about the word's bytes, so a decoder that already holds the bytes
-need not build the value at all.  `decodeAddressBAVal` is this equation. -/
+need not build the value at all.  `readAddressBA` is this equation. -/
 theorem decodeAddress_eq_window (buf : List UInt8) :
     decodeAddress buf =
       if 32 ≤ buf.length ∧ (buf.take 32).take 12 = List.replicate 12 0 then
