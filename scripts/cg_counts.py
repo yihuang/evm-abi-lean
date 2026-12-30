@@ -29,9 +29,11 @@ Usage:
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BENCH_RE = re.compile(r"^BENCH (\S+) (\d+) (\d+)$")
@@ -40,7 +42,7 @@ REFS_RE = re.compile(r"I\s+refs:\s+([\d,]+)")
 # Extra reps in the first pair of runs.
 PROBE_REPS = 16
 # A row's extra reps must execute at least this much, so that what two runs
-# of one binary disagree by (a few hundred instructions) is noise against it.
+# of one binary disagree by (a few thousand instructions) is noise against it.
 MIN_WORK = 2_000_000
 # Ceiling on the extra reps a cheap row is given.
 MAX_REPS = 100_000
@@ -87,11 +89,18 @@ def per_rep(binary: Path, key: str, count=callgrind) -> int:
     return max(round(work / extra), 1)
 
 
-def snapshot(binary: Path, count=callgrind) -> dict:
-    out = {}
-    for key in keys_of(binary):
-        out[key] = per_rep(binary, key, count)
-        print(f"{key:<36} {out[key]:>12,}", file=sys.stderr, flush=True)
+def snapshot(binary: Path, jobs: int, count=callgrind) -> dict:
+    """Every row's count, `jobs` rows at a time.
+
+    Nearly all of a run is process start under valgrind, whatever the reps, so
+    the cost is the number of processes.  Sharing the machine is safe for a
+    count, as it would not be for a time.
+    """
+    keys, out = keys_of(binary), {}
+    with ThreadPoolExecutor(jobs) as pool:
+        for key, n in zip(keys, pool.map(lambda k: per_rep(binary, k, count), keys)):
+            out[key] = n
+            print(f"{key:<36} {n:>12,}", file=sys.stderr, flush=True)
     return out
 
 
@@ -129,13 +138,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--snapshot", nargs=2, metavar=("BIN", "OUT"))
     ap.add_argument("--diff", nargs=2, metavar=("BEFORE", "AFTER"))
+    ap.add_argument("--jobs", type=int, default=os.cpu_count(),
+                    help="rows counted at once (default: one per CPU)")
     ap.add_argument("--threshold", type=float, default=0.01,
                     help="fractional increase that counts (default: %(default)s)")
     args = ap.parse_args()
 
     if args.snapshot:
         binary, out = Path(args.snapshot[0]).resolve(), Path(args.snapshot[1])
-        out.write_text(json.dumps(snapshot(binary), indent=1, sort_keys=True))
+        out.write_text(json.dumps(snapshot(binary, args.jobs), indent=1, sort_keys=True))
     elif args.diff:
         before, after = (json.loads(Path(p).read_text()) for p in args.diff)
         sys.exit(diff(before, after, args.threshold))
