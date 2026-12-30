@@ -4,8 +4,8 @@
 Timing on a shared runner cannot carry a threshold: row medians drift 5-30%
 between runs, so any threshold small enough to catch a real regression
 invents several a week.  Counting instructions removes the drift rather than
-averaging it away -- three runs of one binary spanned 0.0006%, so re-running
-buys nothing.
+averaging it away.  What is left is a fixed step per process, not a share of
+the work, so a row only has to do enough work to drown it (`MIN_WORK`).
 
 The count is not a pure function of the code under test, though: a commit
 that changes codegen shifts layout, and untouched rows move by a fraction of
@@ -16,7 +16,7 @@ question for the wall-clock job, not by itself a verdict.
 A row is the difference between two runs of the same binary that differ only
 in their rep count (`bench --reps=N <key>`), divided by the extra reps.
 Process start, module initialisation and the row's own fixture are in both
-runs and cancel exactly.  One run per row could not do that: the fixture is
+runs and cancel, up to that step.  One run per row could not do that: the fixture is
 several times the work on some rows (a `bytes[]` decode input built by the
 specification encoder), and a row of a few thousand instructions sat below
 what process start fails to cancel between two builds.
@@ -39,11 +39,14 @@ from pathlib import Path
 BENCH_RE = re.compile(r"^BENCH (\S+) (\d+) (\d+)$")
 REFS_RE = re.compile(r"I\s+refs:\s+([\d,]+)")
 
-# Extra reps in the first pair of runs.
-PROBE_REPS = 16
-# A row's extra reps must execute at least this much, so that what two runs
-# of one binary disagree by (a few thousand instructions) is noise against it.
-MIN_WORK = 2_000_000
+# What a row's extra reps should execute.  On CI's x86 runner two counts of the
+# same code differ by up to 200,000 instructions, in steps of 64 Ki and
+# whatever the row: half a percent of this.
+MIN_WORK = 40_000_000
+# A row's reps are sized from its time in a plain run of this many reps, taking
+# a nanosecond for this many instructions (measured: 16 to 26).
+SIZING_REPS = 32
+INSTR_PER_NS = 15
 # Ceiling on the extra reps a cheap row is given.
 MAX_REPS = 100_000
 
@@ -64,24 +67,25 @@ def callgrind(binary: Path, args: list) -> int:
     return int(m.group(1).replace(",", ""))
 
 
-def keys_of(binary: Path) -> list:
-    p = subprocess.run([str(binary), "--once"], capture_output=True, text=True)
+def rows_of(binary: Path) -> dict:
+    """Every row the binary knows, with its time per rep in nanoseconds."""
+    p = subprocess.run([str(binary), f"--reps={SIZING_REPS}"], capture_output=True, text=True)
     if p.returncode != 0:
         sys.stderr.write(p.stdout + p.stderr)
         sys.exit(f"{binary} failed ({p.returncode})")
-    keys = [m[1] for m in map(BENCH_RE.match, p.stdout.splitlines()) if m]
-    if not keys:
+    rows = {m[1]: int(m[2]) for m in map(BENCH_RE.match, p.stdout.splitlines()) if m}
+    if not rows:
         sys.exit(f"no BENCH lines from {binary}: is this the bench?")
-    return keys
+    return rows
 
 
-def per_rep(binary: Path, key: str, count=callgrind) -> int:
+def per_rep(binary: Path, key: str, ns: int, count=callgrind) -> int:
     """Instructions one rep of `key` executes."""
     one = count(binary, ["--reps=1", key])
-    extra = PROBE_REPS
+    extra = min(MAX_REPS, math.ceil(MIN_WORK / (max(ns, 1) * INSTR_PER_NS)))
     work = count(binary, [f"--reps={1 + extra}", key]) - one
-    if work < MIN_WORK:
-        # A cheap row: size the run from what the probe measured.
+    if work < MIN_WORK / 2:
+        # The plain run was slow and undersized the row: size it from the count.
         extra = min(MAX_REPS, math.ceil(MIN_WORK / max(work / extra, 1)))
         work = count(binary, [f"--reps={1 + extra}", key]) - one
     # A row below the noise would come out non-positive; clamp so the diff
@@ -96,9 +100,10 @@ def snapshot(binary: Path, jobs: int, count=callgrind) -> dict:
     the cost is the number of processes.  Sharing the machine is safe for a
     count, as it would not be for a time.
     """
-    keys, out = keys_of(binary), {}
+    rows, out = rows_of(binary), {}
     with ThreadPoolExecutor(jobs) as pool:
-        for key, n in zip(keys, pool.map(lambda k: per_rep(binary, k, count), keys)):
+        counts = pool.map(lambda key: per_rep(binary, key, rows[key], count), rows)
+        for key, n in zip(rows, counts):
             out[key] = n
             print(f"{key:<36} {n:>12,}", file=sys.stderr, flush=True)
     return out
