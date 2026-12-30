@@ -111,16 +111,18 @@ Decoding was untouched by the streaming-encoder work and still pays on tuples:
 
 | shape | `decodeStrict` | compiled |
 |---|---|---|
-| `(bool × 8)` | 558 ns | **254 ns** |
-| `(uint256, bool)[]`, 100 elements | 20.00 µs | **9.91 µs** |
-| `(address, uint256)` | 167 ns | **104 ns** |
+| `(bool × 8)` | 400 ns | **254 ns** |
+| `(uint256, bool)[]`, 100 elements | 13.36 µs | **9.42 µs** |
+| `(address, uint256)` | 128 ns | **94 ns** |
 | `bool[]`, 100 elements | 2.74 µs | 2.75 µs |
 | `uint256[]`, 100 full-width words | 2.62 µs | 2.59 µs |
 | `bytes[]`, 100 × 256 B | **5.99 µs** | 7.02 µs |
 
-Arrays of words are level: both sides run the same fused walk. The one loss is
-`bytes[]`: the generic decoder streams it (`decodeDynElems`), the compiled one
-binds per element.
+The generic walker got faster on tuples (below), so compiling one gains less
+than it did; the compiled column did not get slower. Arrays of words are
+level: both sides run the same fused walk. The one loss is `bytes[]`: the
+generic decoder streams it (`decodeDynElems`), the compiled one binds per
+element.
 
 ## Where the time goes
 
@@ -238,6 +240,7 @@ as a `@[specialize]`d parameter) and one serves the dynamic ones
 
 | row | before | after | |
 |---|---|---|---|
+| `decode uint256[]` 2000 | 173 µs | **66 µs** | 2.6× |
 | `decode bool[]` 2000 | 142.6 µs | **69.7 µs** | 2.05× |
 | `decode bytes32[]` 2000 | 160.3 µs | **80.3 µs** | 2.00× |
 | `decode address[]` 500 | 45.5 µs | **24.0 µs** | 1.90× |
@@ -247,18 +250,32 @@ as a `@[specialize]`d parameter) and one serves the dynamic ones
 What is left on those rows is one `extract` per element — the payload *is*
 the value, so the copy is the work.
 
-A dynamic (`bytes`/`string`) element threads three cursors — head, tail and
-frontier — through the shared `elemAt` step: the offset word must equal the
-frontier, the payload is read at the tail cursor by the same packed helper
-`decodeBAValFast` uses (`decodeBytesBAVal` / `decodeStringBAVal`), and head
-advances by 32 while tail and frontier advance by what the payload consumed.
-The reader returns `GetBA.Result` directly, so its run lemma is a plain option
-equality with no arithmetic on `32 * (k + 1)` and no nested-match transport.
+The reader must not build an `Option` the walk then matches: a `uint` reader
+that went through `wordAtBA` and `Option.map` cost 15% a word.
 
-The reader has to be `@[inline]` and must not be a partial application that
-builds an `Option` the walk then matches — a `readUintBA` that went through
-`wordAtBA` and `Option.map` cost 15% a word; the same shape without the extra
-`some` is level with the hand-written per-type walk it replaced.
+The walk is picked inside the walker's array clauses (`runElems`), so it applies
+to an array at any depth. It used to be picked from the *top-level* type, which
+fused `uint256[]` and not `(uint256[])`, the shape of every call's arguments:
+
+| | `T[]` | `(T[])` then | `(T[])` now |
+|---|---|---|---|
+| `decode uint256[]` 1000 | 24.9 µs | 68.6 µs | **25.1 µs** |
+| `decode bytes[]` 500 | 32.3 µs | 47.4 µs | **31.8 µs** |
+
+### A walker takes its cursors as arguments
+
+Written as `GetBA` values (`decodeElemBAVal t`, loops in `do`-notation) the
+generic walkers each compiled to a function *returning a closure*: an
+allocation and an indirect call per component. With the cursors as arguments:
+
+| row | before | after | |
+|---|---|---|---|
+| `decode (uint256, bool)[]` 1000 | 200.8 µs | **135.8 µs** | 1.48× |
+| `decode` a static 4-tuple | 304 ns | **227 ns** | 1.34× |
+| `decode nest/200` | 34.5 µs | **28.7 µs** | 1.20× |
+
+A tuple component still costs ~60 ns against ~26 for a fused array element:
+`isStatic` per component, and the `Option`, pair and `Result` each allocates.
 
 ### An `int` is a word
 
@@ -281,12 +298,8 @@ against this branch, same machine:
 | `decode int256[]` 1000, value `-1` | 1212 µs | **38.8 µs** | 31× |
 
 A `2 ^ k` with a **runtime** `k` is a loop, not a constant: check the limbs.
-
-The decode mirror: the generic walk costs ~eight allocations per element,
-`decodeStaticElems` reads a `uint256[]` word with a bounds check, a `UInt256`
-and a cons, swapped in by `@[csimp]` at the `decodeBAVal` boundary (a
-`mutual` block's bodies are compiled before any attribute placed after
-them). `decode uint256[]` 2000: 173 → 66 µs/op, 1.3× ahead of go-ethereum.
+And at width 256 check nothing — the range is every word: `decode int256[]`
+1000 went 36.2 → **25.6 µs**, level with `uint256[]`.
 
 ## Measured negatives
 
@@ -325,11 +338,12 @@ reasoned about.
   is `List`-indexed. And the word read spends 32 `lean_nat_add`s an element
   against these twelve: the arithmetic is in the indices, not the lengths.
 * **`USize` indices and `ByteArray.uget`** for those reads — 1.48× on a limb read,
-  and unreachable. Nothing takes a `Nat` offset to a `USize` one soundly:
-  `USize.toNat_ofNat` gives `n % 2 ^ System.Platform.numBits`, `usize` truncates
-  with no lemma back, and `a.size < USize.size` is unprovable. Core justifies
-  `uget` in prose, as a runtime invariant; taking it costs an assumption in the
-  public API.
+  and not reachable without a run-time guard. Nothing takes a `Nat` offset to a
+  `USize` one soundly: `USize.toNat_ofNat` gives `n % 2 ^ System.Platform.numBits`,
+  `usize` truncates with no lemma back, and `a.size < USize.size` is unprovable.
+  lean-binary's `pushBEFast` does take that route for *writes*, behind
+  `acc.size + 32 < noWrapLimit` with the `Nat` path as the fallback; the same
+  guard on the read side is untried.
 
 * **`putUint` as a `word` leaf**, like `putWord`: `bytes[]` +5%, `bool[]`
   +37%. For a *small* word the chunk path was already cheap — one

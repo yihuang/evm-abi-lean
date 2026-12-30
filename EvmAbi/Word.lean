@@ -154,6 +154,16 @@ theorem toNat_lt_two_pow_of_le {m : Nat} (w : UInt256) (hm : 256 ≤ m) :
     w.toNat < 2 ^ m :=
   Nat.lt_of_lt_of_le w.toNat_lt (Nat.pow_le_pow_right (by omega) hm)
 
+/-- The signed counterpart: at width 256 and above the `intM` range is every
+word, so the decoders test `256 ≤ m` first and skip `signedFits` — which at
+that width costs eight limb checks to say `true`. -/
+theorem toInt_bounds_of_le {k : Nat} (w : UInt256) (hk : 256 ≤ k) :
+    -((2 ^ (k - 1) : Nat) : Int) ≤ w.toInt ∧ w.toInt < ((2 ^ (k - 1) : Nat) : Int) := by
+  have hp : 2 ^ 255 ≤ 2 ^ (k - 1) := Nat.pow_le_pow_right (by omega) (by omega)
+  have hw : w.toNat < 2 ^ 256 := by simpa [UInt256.size] using w.toNat_lt
+  unfold UInt256.toInt
+  split <;> constructor <;> omega
+
 /-- A word read out of a `ByteArray` is below `2 ^ 256`, like any word. -/
 theorem natAtBA_lt {ba : ByteArray} {off n : Nat} (h : natAtBA ba off = some n) :
     n < 2 ^ 256 := natAt_lt (by rwa [← natAtBA_eq])

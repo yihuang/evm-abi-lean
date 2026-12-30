@@ -40,7 +40,7 @@ delegation (`Spec.decodeElems` / `Spec.decode_static_append`).
 `Get2` with the two cursors as naturals into one buffer — and pairs every
 primitive with an agreement lemma under `off ↦ ba.data.toList.drop off`, so
 the list primitives transport rather than being restated.  Reads there go
-through `natAtBA` / `windowList`, never through a slice.  `EvmAbi.Spec`
+through `natAtBA` / `windowBA`, never through a slice.  `EvmAbi.Spec`
 holds the spec codec proper (defs, helper packages, static delegation); the
 theorem families live in `EvmAbi.Spec.Roundtrip` / `EvmAbi.Spec.Sound` /
 `EvmAbi.Spec.Strict` (each family is one self-contained `mutual` block, all
@@ -64,21 +64,25 @@ in `namespace EvmAbi.Spec`).
 * The per-component step (`decodeElem`) stays a **bare run**
   (`⟨fun head tails E => …⟩`): the frontier check `o = E` needs the
   state, which `do`-notation cannot read.  The walkers use `do`-notation.
+* **A runtime walker takes its cursors as arguments.**  A `GetBA`-valued
+  definition compiles to a function returning a closure: an allocation and an
+  indirect call per component.  `decodeElemRun` / `decodeElemsRun` /
+  `decodeTupleRun` are what runs; the `GetBA` forms are defined from them, and
+  `decodeElemsBAVal_succ` / `decodeTupleBAVal_cons` are what proofs unfold.
 * **An element array gets a fused walk, written once.**  The generic element
-  loop costs a `GetBA` bind, a `Result` and two `Option`s per element; a plain
-  recursion is worth ~2×.  Two walks cover every element type and both take
-  the reader as a `@[specialize]`d parameter, so a new element type costs a
-  `read*BA` (one `Option`, `@[inline]`) and one element-step `_run` lemma:
-  `decodeStaticElems` (one word per element, value only — `readBoolBA`,
-  `readBytesNBA`, `readAddressBA`, `readUintBA`; the fused clause is
-  `finishArray`) and `decodeDynElems` (three cursors through `elemAt`,
-  returning `GetBA.Result` directly so the run lemma is a plain option
-  equality; `decodeBytesBAVal` / `decodeStringBAVal`).  Their run lemmas take
-  the element-step equation as a hypothesis, and the clause is one case in
-  `decodeBAValFused` plus one line in `decodeBAValFast_eq_fused`
-  (`array_fused_eq`).  Do not split them back per type — a reader that is a
-  partial application loses the specialisation and the walk goes through
-  `lean_apply`, which measured 15–30% slower.
+  loop costs a bind, a `Result` and two `Option`s per element; a plain
+  recursion is worth ~2×.  Two walks take the reader as a `@[specialize]`d
+  parameter: `decodeStaticElems` (one word per element — `readBoolBA`,
+  `readBytesNBA`, `readAddressBA`, `readUintBAWide`/`Narrow`,
+  `readIntBAWide`/`Narrow`) and `decodeDynElems` (three cursors through
+  `elemAt`; `decodeBytesBAVal` / `decodeStringBAVal`).  A `read*BA` is the
+  *only* definition of its type's read — the walker's clause and the compiled
+  leaf are `leaf read*BA` — so a new element type costs one, plus an arm in
+  `runElems` and `runElems_eq`.  `runElems` is called from the walker's own array
+  clauses, so the walk is fused at any depth: keep it there, not in a wrapper
+  matching the top-level type.  Do not split the walks per type — a reader that is a
+  partial application loses the specialisation and goes through `lean_apply`
+  (15–30% slower).
 * **Never walk the chunk tree for a size.**  `Part.headSize`/`tailSize`
   and `putHeads` read `Builder.size`, the cached count, because the
   head/tail layout asks for every tail's size while writing the offset
@@ -98,7 +102,7 @@ in `namespace EvmAbi.Spec`).
   check — because that silently turns every append into a full copy.  The mark
   does not skip the uniqueness test; it makes a failed one panic under
   `LEAN_ABORT_ON_NONLINEAR=1` (set in CI) instead of copying.
-* **Windows are clamped.**  `windowList` and anything like it must clamp
+* **Windows are clamped.**  `windowBA` and anything like it must clamp
   their end to `ba.size`: the length is a word off the wire, and
   `ByteArray.extract` sizes its copy from the range it is handed, so an
   unclamped window asks the allocator for up to `2 ^ 256` bytes.  `take`
@@ -157,7 +161,7 @@ in `namespace EvmAbi.Spec`).
   their head size as a *parameter* for the same reason, with `rfl` against
   `Ty.headSize`/`headSizeSum` as the emitted justification.
 * **The decoder's equalities are between `GetBA` programs**, so they go
-  through `funext` and a local `getBA_ext`, and the branches close by `rfl`
+  through `funext` and `GetBA.ext_run`, and the branches close by `rfl`
   only after both matches have been reduced — `cases hq : e <;> simp only [hq]`
   where a bare `rfl` fails, because the two sides use *different* auxiliary
   matchers with the same body.

@@ -320,10 +320,10 @@ def benchValBA (payload : Nat) (p : payload < 2 ^ 64) (n : Nat) (h : n < 2 ^ 64)
   timeIt "encode (BA)          " (fun _ => (encode flatTy vba).size)
   IO.println s!"  agree: {(encode flatTy vba) == (Spec.encodeByteArray flatTy v)} ∧ {(decodeStrict flatTy ba).isSome == (decodeStrictBA flatTy ba).isSome}"
 
-/-- `bytesN` payloads — the fixed-word decode.  `decodeStrictBA` reads each
-payload as a ≤32-cell cons list (`windowList`) and repacks it;
-`decodeStrict` now extracts the payload in one `copySlice` with the padding
-checked by index (`allZerosBA`), so this row isolates the list round-trip. -/
+/-- `bytesN` payloads — the fixed-word decode.  `decodeStrictBA` is the
+`t.Val`-level decoder: the same packed walk, with every payload then denoted
+back to a cons list (`ValBA.toList`).  `decodeStrict` keeps the packed
+`extract`, so this row isolates the list round-trip. -/
 def benchBytesN (n : Nat) (h : n < 2 ^ 64) : IO Unit := do
   let t : Ty := .array (.bytesN 32)
   let el : Ty.Val (.bytesN 32) := ⟨List.replicate 32 7, by decide⟩

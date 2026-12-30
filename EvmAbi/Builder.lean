@@ -784,6 +784,10 @@ instance : Monad GetBA where
     | none => none
     | some r => (f r.val).run ba r.head r.tails r.frontier⟩
 
+/-- Two `GetBA` programs that run the same are the same. -/
+theorem ext_run {x y : GetBA α} (h : x.run = y.run) : x = y := by
+  cases x; cases y; congr
+
 @[simp] theorem pure_run (a : α) (ba : ByteArray) (ho to E : Nat) :
     (pure a : GetBA α).run ba ho to E = some ⟨a, ho, to, E⟩ := rfl
 

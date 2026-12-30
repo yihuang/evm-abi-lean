@@ -51,6 +51,8 @@ namespace Width
 /-- The byte length denoted by a width parameter (`1..32`). -/
 def bytes (w : Width) : Nat := w.idx.val + 1
 
+theorem bytes_le (w : Width) : w.bytes ≤ 32 := w.idx.isLt
+
 /-- The bit length denoted by a `uint`/`int` width parameter (`8..256`). -/
 def bits (w : Width) : Nat := (w.idx.val + 1) * 8
 

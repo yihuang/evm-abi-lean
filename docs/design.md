@@ -280,7 +280,7 @@ were moved to sibling modules: `Spec.Roundtrip`, `Spec.Sound`,
 | **Roundtrip** | `Spec.Roundtrip` | `decode_roundtrip` family — every encoding decodes back, leaving the suffix untouched |
 | **Soundness** | `Spec.Sound` | `decode_sound` family — the decoder only produces encodings |
 | **Strict API** | `Spec.Strict` | `Spec.decodeStrict`, `Spec.IsCanonical`, and the capstones |
-| **Runtime codec** | `Codec` + `Codec.ByteArray` | `encode`/`decode`/`decodeStrict`/`IsCanonical` over `ByteArray` and `ValBA`; the offset primitives (`natAtBA`, `windowList`), `decodeBAVal` *defined* as the `Spec` decoder at the offset (`ValBA.ofList`), the offset walker `@[csimp]` swaps in for it, and the one agreement family (`decodeBAValFast_eq_spec`, `decodeStrictBAVal_eq`) that proves the swap |
+| **Runtime codec** | `Codec` + `Codec.ByteArray` | `encode`/`decode`/`decodeStrict`/`IsCanonical` over `ByteArray` and `ValBA`; the offset primitives (`natAtBA`, `windowBA`), `decodeBAVal` *defined* as the `Spec` decoder at the offset (`ValBA.ofList`), the offset walker `@[csimp]` swaps in for it, and the one agreement family (`decodeBAValFast_eq_spec`, `decodeStrictBAVal_eq`) that proves the swap |
 
 **Static delegation** is the first milestone: for static types the frontier
 never moves and the tail cursor is never read, so the roundtrips hold
