@@ -77,19 +77,19 @@ indexed read and materialising only the payloads that a `bytes`/`string`/
 test per component and per array element — so the win depends on how much
 layout there was to remove.
 
-Encoding does not pay: the machine `abi_codec` emits assembles a `Builder`,
-and the streaming encoder beats it by up to 3.6×. Medians of ten runs, the
-faster side in bold:
+Encoding has none left to remove: the `Builder` that `abi_codec` emits is up to
+3.6× slower than the streaming `encode`, so a compiled encoder runs `encode`
+([design](design.md), §3.8). Medians of ten runs, level up to noise:
 
 | shape | `encode` | compiled |
 |---|---|---|
-| `(bool × 8)` | **126 ns** | 164 ns |
-| `(address, uint256)` — one call's arguments | **67 ns** | 90 ns |
+| `(bool × 8)` | **126 ns** | 127 ns |
+| `(address, uint256)` — one call's arguments | **67 ns** | 68 ns |
 | `(address, uint256, bytes)` | 188 ns | 188 ns |
-| `bool[]`, 100 elements | **556 ns** | 2.00 µs |
-| `uint256[]`, 100 full-width words | **1.49 µs** | 3.28 µs |
-| `(uint256, bool)[]`, 100 elements | **4.59 µs** | 6.75 µs |
-| `bytes[]`, 100 × 256 B | **2.99 µs** | 10.38 µs |
+| `bool[]`, 100 elements | **556 ns** | 569 ns |
+| `uint256[]`, 100 full-width words | **1.49 µs** | 1.53 µs |
+| `(uint256, bool)[]`, 100 elements | **4.59 µs** | 4.51 µs |
+| `bytes[]`, 100 × 256 B | **2.99 µs** | 3.12 µs |
 
 ### `address`: regressed at #45, fixed here
 

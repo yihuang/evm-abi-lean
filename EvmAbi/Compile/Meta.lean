@@ -79,6 +79,7 @@ The declarations the command emits, for a name `foo`:
 | `foo.put` / `foo.put_denotes` | the compiled encoder in builder form |
 | `foo` | the encoder users call: `ValBA foo.ty → ByteArray` |
 | `foo_eq` | `foo v = EvmAbi.Codec.encode foo.ty v` |
+| `foo_stream` / `foo_eq_stream` | what compiled code runs for `foo`: `encode foo.ty`, by `@[csimp]` |
 | `foo_decodeStrict` | the roundtrip, inherited from `decodeStrict_encode` |
 -/
 
@@ -465,6 +466,13 @@ private def emitEncoder (root : Name) (trace : Bool) (t : Ty) (tyId : Ident) (en
   elabCommand (← `(theorem $(mkIdent (Name.appendAfter encName "_eq")) :
     ∀ (v : EvmAbi.ValBA $tyId), $encId v = EvmAbi.Codec.encode $tyId v :=
       EvmAbi.Compile.run_eq_encode $putThmId))
+  -- what compiled code runs in its place: `encode` at this type
+  -- (`run_eq_encode_fun`)
+  let streamId := mkIdent (Name.appendAfter encName "_stream")
+  elabCommand (← `(def $streamId : EvmAbi.ValBA $tyId → ByteArray :=
+    fun v => EvmAbi.Codec.encode $tyId v))
+  elabCommand (← `(@[csimp] theorem $(mkIdent (Name.appendAfter encName "_eq_stream")) :
+    @$encId = @$streamId := EvmAbi.Compile.run_eq_encode_fun $putThmId))
   elabCommand (← `(theorem $(mkIdent (Name.appendAfter encName "_decodeStrict")) :
     ∀ (v : EvmAbi.ValBA $tyId), ($encId v).size < 2 ^ 256 →
       EvmAbi.Codec.decodeStrict $tyId ($encId v) = some v :=

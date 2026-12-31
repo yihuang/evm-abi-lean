@@ -333,6 +333,14 @@ theorem run_eq_encode {t : Ty} {f : ValBA t → Builder} (hf : Denotes t f) (v :
     (f v).run = encode t v := by
   rw [Builder.run_eq_toByteArray, hf v, ← Builder.run_eq_toByteArray, encode]
 
+/-- The same statement between functions — the shape a `@[csimp]` swap takes.
+The emitter states one per compiled encoder, so that compiled code calling it
+runs `encode`, the faster writer, while the builder form stays the definition
+the kernel evaluates. -/
+theorem run_eq_encode_fun {t : Ty} {f : ValBA t → Builder} (hf : Denotes t f) :
+    (fun v => (f v).run) = fun v => encode t v :=
+  funext (run_eq_encode hf)
+
 /-- The compiled encoder inherits the verified roundtrip: what it writes,
 `decodeStrict` reads back as the very same value. -/
 theorem decodeStrict_run {t : Ty} {f : ValBA t → Builder} (hf : Denotes t f)

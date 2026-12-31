@@ -374,11 +374,12 @@ def benchBytesN (n : Nat) (h : n < 2 ^ 64) : IO Unit := do
 
 /-! ## the compiled encoder (`EvmAbi.Compile.Meta`)
 
-The compiled encoder writes the same bytes as `encode` (that is `foo_eq`), so
-what these rows measure is only what compilation removed: the `Ty` match per
-value, the `isStatic` test per component *and per array element*, the
-`List Part` a tuple or array allocates, and the three walks `putParts` makes
-over it.  Small values show it best — there the per-call work is the work. -/
+A compiled encoder is `encode` at its type (`foo.encode_eq`), and compiled
+code runs it as exactly that (`foo.encode_stream`).  So each pair of encoder
+rows below should agree: a gap means the swap stopped reaching the call.  The
+decoder rows are the ones that still measure what compilation removes: the
+`Ty` match per value and the `isStatic` test per component and per array
+element. -/
 
 open EvmAbi.Compile.Meta
 
