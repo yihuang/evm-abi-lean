@@ -475,8 +475,11 @@ assumed: `headSizes_partsOfTupleBA` proves the numeral is the head section's
 real size.
 
 What it buys is measured in [performance](performance.md): a compiled decoder is
-faster on tuples and level on arrays of words, and a compiled encoder is slower
-than the streaming `encode`, which has no layout overhead left to remove.
+faster on tuples and level on arrays of words.  The emitted encoder is slower
+than the streaming `encode`, which has no layout overhead left to remove, so
+the emitter restates `foo.encode_eq` as a `@[csimp]` swap
+(`foo.encode_eq_stream`): compiled code runs `encode`, and the kernel still
+evaluates the emitted builder.
 
 The instructions are `@[inline]` and the loops `@[specialize]`, and both
 matter: an instruction is a three-field state, so folding it into the loop

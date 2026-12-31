@@ -368,12 +368,13 @@ messages by design.
 | `foo.put` / `foo.read` (+ `_denotes` / `_reads`) | the compiled encoder in builder form, and the compiled reader |
 | `foo.encode`, `foo.decode`, `foo.decodeStrict`, `foo.isCanonical` | the four names of the runtime API, compiled |
 | `foo.encode_eq`, `foo.decode_eq`, `foo.decodeStrict_eq`, `foo.isCanonical_eq` | each one *is* its `EvmAbi` counterpart |
+| `foo.encode_stream` / `foo.encode_eq_stream` | what compiled code runs for `foo.encode`: `encode foo.ty`, by `@[csimp]` |
 | `foo.encode_decodeStrict` / `foo.decodeStrict_encode` | each direction against the *generic* other one |
 | `foo.decodeStrict_uniq` | a buffer `foo.decodeStrict` accepts is the encoding of what it read |
 | `foo.roundtrip` | `foo.decodeStrict (foo.encode v) = some v` |
 
 `abi_encoder foo "…"` emits the encoder half under the plain name `foo`
-(`foo_eq`, `foo_decodeStrict`); `abi_decoder foo "…"` the decoder half
+(`foo_eq`, `foo_stream`, `foo_decodeStrict`); `abi_decoder foo "…"` the decoder half
 (`foo_eq`, `foo_encode`, `foo_uniq`).
 
 A string that is not an ABI type is a compile-time error at the string, and
@@ -435,9 +436,9 @@ Theorems* section, on compiled code.
 ### What it costs
 
 Compilation removes the *layout* overhead and nothing else.  That pays when
-decoding tuples, and not when encoding, where the streaming `encode` already
-does without it.  The tables, and the optimizations measured and rejected, are
-in [docs/performance.md](docs/performance.md).
+decoding tuples.  The streaming `encode` already does without it, so a compiled
+encoder runs `encode`.  The tables, and the optimizations measured and
+rejected, are in [docs/performance.md](docs/performance.md).
 
 ## Proof Structure
 
